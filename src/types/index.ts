@@ -333,6 +333,16 @@ export interface LocationData {
   canalType: 'MAIN_OUTFALL' | 'BRANCH_DRAIN' | 'FIELD_COLLECTOR' | 'SIPHON_CULVERT';
   elevationMeters: number;
   telemetrySource?: TelemetrySource;
+  benchRawDistancesCm?: {
+    farmCm: number | null;
+    downstreamCm: number | null;
+  };
+  benchHardwareState?: {
+    greenLedOn: boolean;
+    redLedOn: boolean;
+    buzzerOn: boolean;
+    rateOfRiseFromHardware: boolean;
+  };
 }
 
 export interface FarmerRecord {
@@ -499,12 +509,17 @@ export interface BenchTelemetryPayload {
   nodeKey?: string;
   farmLevelCm: number | null;
   downstreamLevelCm: number | null;
+  farmDistanceCm?: number | null;
+  downstreamDistanceCm?: number | null;
   rateOfRiseCmHr?: number;
   freeboardCm?: number;
   floatTripped?: boolean;
   velocityMs?: number;
   sensorFault?: boolean;
   faultReason?: string;
+  greenLedOn?: boolean;
+  redLedOn?: boolean;
+  buzzerOn?: boolean;
   timestamp?: string;
 }
 
@@ -513,13 +528,19 @@ export interface BenchTelemetryReading {
   nodeCode: string;
   farmLevelCm: number | null;
   downstreamLevelCm: number | null;
+  farmDistanceCm?: number | null;
+  downstreamDistanceCm?: number | null;
   differentialCm: number | null;
   rateOfRiseCmHr: number;
+  rateOfRiseFromHardware?: boolean;
   freeboardCm?: number;
   floatTripped?: boolean;
   velocityMs?: number;
   sensorFault?: boolean;
   faultReason?: string;
+  greenLedOn?: boolean;
+  redLedOn?: boolean;
+  buzzerOn?: boolean;
   timestamp: string;
   receivedAt: string;
 }

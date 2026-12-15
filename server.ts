@@ -1045,13 +1045,19 @@ interface BenchStoredReading {
   nodeCode: string;
   farmLevelCm: number | null;
   downstreamLevelCm: number | null;
+  farmDistanceCm?: number | null;
+  downstreamDistanceCm?: number | null;
   differentialCm: number | null;
   rateOfRiseCmHr: number;
+  rateOfRiseFromHardware: boolean;
   freeboardCm?: number;
   floatTripped?: boolean;
   velocityMs?: number;
   sensorFault?: boolean;
   faultReason?: string;
+  greenLedOn: boolean;
+  redLedOn: boolean;
+  buzzerOn: boolean;
   timestamp: string;
   receivedAt: string;
 }
@@ -1091,8 +1097,8 @@ function parseOptionalNullableNumber(value: unknown): { valid: boolean; value: n
 
 function computeBenchRateOfRise(
   history: Array<{ timestamp: string; farmLevel: number }>
-): number {
-  if (!history || history.length < 2) return 0;
+): { rate: number; fromHardware: boolean } {
+  if (!history || history.length < 2) return { rate: 0, fromHardware: false };
   const sorted = [...history].sort(
     (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
   );
@@ -1100,8 +1106,11 @@ function computeBenchRateOfRise(
   const previous = sorted[Math.max(0, sorted.length - 4)];
   const timeDiffHours =
     (new Date(latest.timestamp).getTime() - new Date(previous.timestamp).getTime()) / (1000 * 60 * 60);
-  if (timeDiffHours <= 0) return 0;
-  return Number(((latest.farmLevel - previous.farmLevel) / timeDiffHours).toFixed(2));
+  if (timeDiffHours <= 0) return { rate: 0, fromHardware: false };
+  return {
+    rate: Number(((latest.farmLevel - previous.farmLevel) / timeDiffHours).toFixed(2)),
+    fromHardware: true,
+  };
 }
 
 function computeBenchConnectionState(entry: BenchNodeEntry | undefined, nowMs: number) {
@@ -1122,7 +1131,17 @@ function computeBenchConnectionState(entry: BenchNodeEntry | undefined, nowMs: n
   return { connected: false, status: 'disconnected' as const, ageMs };
 }
 
-function computeBenchRiskPreview(reading: BenchStoredReading) {
+function computeBenchRiskPreview(reading: {
+  farmLevelCm: number | null;
+  downstreamLevelCm: number | null;
+  differentialCm: number | null;
+  rateOfRiseCmHr: number;
+  rateOfRiseFromHardware?: boolean;
+  freeboardCm?: number;
+  floatTripped?: boolean;
+  velocityMs?: number;
+  sensorFault?: boolean;
+}) {
   const farm = reading.farmLevelCm;
   const down = reading.downstreamLevelCm;
   const fault =
@@ -1135,22 +1154,59 @@ function computeBenchRiskPreview(reading: BenchStoredReading) {
     down > 450;
 
   if (fault) {
-    return { riskLevel: 'SENSOR_FAULT', beaconActive: false };
+    return {
+      riskLevel: 'SENSOR_FAULT',
+      beaconActive: false,
+      greenLedOn: false,
+      redLedOn: true,
+      buzzerOn: false,
+    };
   }
   if (reading.floatTripped || farm >= 75 || (reading.freeboardCm !== undefined && reading.freeboardCm <= 10)) {
-    return { riskLevel: 'CRITICAL', beaconActive: true };
+    return {
+      riskLevel: 'CRITICAL',
+      beaconActive: true,
+      greenLedOn: false,
+      redLedOn: true,
+      buzzerOn: true,
+    };
   }
   const diff = reading.differentialCm ?? farm - down;
-  if (diff <= 0 || reading.rateOfRiseCmHr >= 8.0 || (reading.velocityMs !== undefined && reading.velocityMs < 0)) {
-    return { riskLevel: 'DANGER', beaconActive: true };
+  const rateRiseAlert = Boolean(reading.rateOfRiseFromHardware) && reading.rateOfRiseCmHr >= 8.0;
+  if (diff <= 0 || rateRiseAlert || (reading.velocityMs !== undefined && reading.velocityMs < 0)) {
+    return {
+      riskLevel: 'DANGER',
+      beaconActive: true,
+      greenLedOn: false,
+      redLedOn: true,
+      buzzerOn: true,
+    };
   }
   if (diff > 18 && reading.velocityMs !== undefined && reading.velocityMs < 0.15) {
-    return { riskLevel: 'DANGER', beaconActive: true };
+    return {
+      riskLevel: 'DANGER',
+      beaconActive: true,
+      greenLedOn: false,
+      redLedOn: true,
+      buzzerOn: true,
+    };
   }
-  if (farm >= 50 || reading.rateOfRiseCmHr >= 4.0) {
-    return { riskLevel: 'WARNING', beaconActive: false };
+  if (farm >= 50 || (Boolean(reading.rateOfRiseFromHardware) && reading.rateOfRiseCmHr >= 4.0)) {
+    return {
+      riskLevel: 'WARNING',
+      beaconActive: false,
+      greenLedOn: false,
+      redLedOn: true,
+      buzzerOn: false,
+    };
   }
-  return { riskLevel: 'NORMAL', beaconActive: false };
+  return {
+    riskLevel: 'NORMAL',
+    beaconActive: false,
+    greenLedOn: true,
+    redLedOn: false,
+    buzzerOn: false,
+  };
 }
 
 /**
@@ -1173,22 +1229,31 @@ app.post('/api/telemetry/bench', (req: Request, res: Response) => {
 
   const farmParsed = parseOptionalNullableNumber(body.farmLevelCm);
   const downParsed = parseOptionalNullableNumber(body.downstreamLevelCm);
+  const farmDistParsed = parseOptionalNullableNumber(body.farmDistanceCm);
+  const downDistParsed = parseOptionalNullableNumber(body.downstreamDistanceCm);
   const rateParsed = parseOptionalNullableNumber(body.rateOfRiseCmHr);
   const freeboardParsed = parseOptionalNullableNumber(body.freeboardCm);
   const velocityParsed = parseOptionalNullableNumber(body.velocityMs);
 
-  if (!farmParsed.valid || !downParsed.valid || !rateParsed.valid || !freeboardParsed.valid || !velocityParsed.valid) {
+  if (
+    !farmParsed.valid ||
+    !downParsed.valid ||
+    !farmDistParsed.valid ||
+    !downDistParsed.valid ||
+    !rateParsed.valid ||
+    !freeboardParsed.valid ||
+    !velocityParsed.valid
+  ) {
     return res.status(400).json({
       success: false,
       message: 'Numeric telemetry fields must be finite numbers or null.',
     });
   }
 
-  if (body.floatTripped !== undefined && typeof body.floatTripped !== 'boolean') {
-    return res.status(400).json({ success: false, message: 'floatTripped must be a boolean.' });
-  }
-  if (body.sensorFault !== undefined && typeof body.sensorFault !== 'boolean') {
-    return res.status(400).json({ success: false, message: 'sensorFault must be a boolean.' });
+  for (const boolField of ['floatTripped', 'sensorFault', 'greenLedOn', 'redLedOn', 'buzzerOn'] as const) {
+    if (body[boolField] !== undefined && typeof body[boolField] !== 'boolean') {
+      return res.status(400).json({ success: false, message: `${boolField} must be a boolean.` });
+    }
   }
   if (body.faultReason !== undefined && body.faultReason !== null && typeof body.faultReason !== 'string') {
     return res.status(400).json({ success: false, message: 'faultReason must be a string.' });
@@ -1207,6 +1272,8 @@ app.post('/api/telemetry/bench', (req: Request, res: Response) => {
   const receivedAt = new Date(nowMs).toISOString();
   const farmLevelCm = farmParsed.value === undefined ? null : farmParsed.value;
   const downstreamLevelCm = downParsed.value === undefined ? null : downParsed.value;
+  const farmDistanceCm = farmDistParsed.value;
+  const downstreamDistanceCm = downDistParsed.value;
   const differentialCm =
     farmLevelCm !== null && downstreamLevelCm !== null
       ? Number((farmLevelCm - downstreamLevelCm).toFixed(1))
@@ -1229,9 +1296,9 @@ app.post('/api/telemetry/bench', (req: Request, res: Response) => {
 
   benchHistoryByNode.set(node.key, updatedHistory);
 
-  const computedRate =
+  const computedRateObj =
     rateParsed.value !== undefined && rateParsed.value !== null
-      ? Number(rateParsed.value.toFixed(2))
+      ? { rate: Number(rateParsed.value.toFixed(2)), fromHardware: true }
       : computeBenchRateOfRise(updatedHistory);
 
   const computedFreeboard =
@@ -1246,13 +1313,29 @@ app.post('/api/telemetry/bench', (req: Request, res: Response) => {
       ? body.faultReason.trim().slice(0, 240)
       : undefined;
 
+  const previewBase = {
+    farmLevelCm,
+    downstreamLevelCm,
+    differentialCm,
+    rateOfRiseCmHr: computedRateObj.rate,
+    rateOfRiseFromHardware: computedRateObj.fromHardware,
+    freeboardCm: computedFreeboard,
+    floatTripped: body.floatTripped,
+    velocityMs: velocityParsed.value ?? undefined,
+    sensorFault: body.sensorFault,
+  };
+  const riskPreview = computeBenchRiskPreview(previewBase);
+
   const reading: BenchStoredReading = {
     nodeKey: node.key,
     nodeCode: node.nodeCode,
     farmLevelCm,
     downstreamLevelCm,
+    ...(farmDistanceCm !== undefined ? { farmDistanceCm } : {}),
+    ...(downstreamDistanceCm !== undefined ? { downstreamDistanceCm } : {}),
     differentialCm,
-    rateOfRiseCmHr: computedRate,
+    rateOfRiseCmHr: computedRateObj.rate,
+    rateOfRiseFromHardware: computedRateObj.fromHardware,
     ...(computedFreeboard !== undefined ? { freeboardCm: computedFreeboard } : {}),
     ...(body.floatTripped !== undefined ? { floatTripped: body.floatTripped } : {}),
     ...(velocityParsed.value !== undefined && velocityParsed.value !== null
@@ -1260,14 +1343,15 @@ app.post('/api/telemetry/bench', (req: Request, res: Response) => {
       : {}),
     ...(body.sensorFault !== undefined ? { sensorFault: body.sensorFault } : {}),
     ...(faultReason ? { faultReason } : {}),
+    greenLedOn: body.greenLedOn !== undefined ? body.greenLedOn : riskPreview.greenLedOn,
+    redLedOn: body.redLedOn !== undefined ? body.redLedOn : riskPreview.redLedOn,
+    buzzerOn: body.buzzerOn !== undefined ? body.buzzerOn : riskPreview.buzzerOn,
     timestamp: timestampIso,
     receivedAt,
   };
 
   benchLatestByNode.set(node.key, { reading, receivedAtMs: nowMs });
   lastBenchNodeKey = node.key;
-
-  const riskPreview = computeBenchRiskPreview(reading);
 
   return res.json({
     success: true,

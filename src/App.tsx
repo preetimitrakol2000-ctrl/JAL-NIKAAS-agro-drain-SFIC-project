@@ -22,6 +22,7 @@ import {
   AreaRecommendation,
   CropInfo,
   PiTelemetryReading,
+  BenchAllTelemetryResponse,
 } from './types';
 import {
   INITIAL_LOCATIONS,
@@ -44,6 +45,12 @@ import {
   computeDifferential,
   checkMitigationEligibility,
 } from './utils/riskEngine';
+import {
+  applyBenchTelemetryToLocation,
+  applyPiTelemetryToLocation,
+  nodeCodeToNodeKey,
+  nodeKeyToNodeCode,
+} from './utils/benchTelemetry';
 import { RoleSelector } from './components/RoleSelector';
 import { Header } from './components/Header';
 import { Navigation } from './components/Navigation';
@@ -117,6 +124,9 @@ export default function App() {
   const [crops] = useState<CropInfo[]>(CROPS_CATALOG);
   const [piTelemetry, setPiTelemetry] = useState<Record<string, PiTelemetryReading>>({});
   const [piTelemetryAvailable, setPiTelemetryAvailable] = useState(true);
+  const [benchModeEnabled, setBenchModeEnabled] = useState<boolean>(false);
+  const [benchTargetNodeKey, setBenchTargetNodeKey] = useState<string>('N1');
+  const [benchTelemetryState, setBenchTelemetryState] = useState<BenchAllTelemetryResponse | null>(null);
 
   // Role and Navigation states
   const [role, setRole] = useState<UserRole>('farmer');
@@ -147,136 +157,115 @@ export default function App() {
   const holdCountdownRef = useRef<NodeJS.Timeout | null>(null);
   const simTicksRef = useRef(0); // simulation ticks since start or reset
   const demoTrendRef = useRef<Record<string, number>>(startingTrends());
+  const manualBenchOptOutRef = useRef<boolean>(false);
+  const benchLastAppliedRef = useRef<Record<string, string>>({});
+  const piLastAppliedRef = useRef<Record<string, string>>({});
+  const thresholdsRef = useRef<RiskThresholdConfig>(thresholds);
+  thresholdsRef.current = thresholds;
 
-  // ---------------- RASPBERRY PI TELEMETRY ----------------
+  // ---------------- RASPBERRY PI & BENCH HARDWARE TELEMETRY ----------------
   useEffect(() => {
     let active = true;
     let requestInFlight = false;
 
-    const pollTelemetry = async () => {
+    const pollAllPiTelemetry = async () => {
       if (requestInFlight) return;
       requestInFlight = true;
       try {
-        const response = await fetch('/api/telemetry');
-        if (!response.ok) throw new Error(`Telemetry API returned HTTP ${response.status}`);
-        const result = (await response.json()) as {
-          readings: Record<string, PiTelemetryReading>;
-        };
+        const [piRes, benchRes] = await Promise.allSettled([
+          fetch('/api/telemetry'),
+          fetch('/api/telemetry/bench'),
+        ]);
         if (!active) return;
 
-        const readings = result.readings || {};
-        setPiTelemetry(readings);
-        setPiTelemetryAvailable(true);
-        if (Object.keys(readings).length > 0) setIsSimulating(false);
+        let nextPiReadings: Record<string, PiTelemetryReading> = {};
+        if (piRes.status === 'fulfilled' && piRes.value.ok) {
+          const result = (await piRes.value.json()) as {
+            readings?: Record<string, PiTelemetryReading>;
+          };
+          nextPiReadings = result.readings || {};
+          setPiTelemetry(nextPiReadings);
+          setPiTelemetryAvailable(true);
+        } else {
+          setPiTelemetryAvailable(false);
+        }
 
-        setLocations((previous) =>
-          previous.map((location) => {
-            const reading = readings[location.nodeCode];
-            if (!reading || location.lastUpdated === reading.receivedAt) return location;
+        let nextBenchData: BenchAllTelemetryResponse | null = null;
+        if (benchRes.status === 'fulfilled' && benchRes.value.ok) {
+          nextBenchData = (await benchRes.value.json()) as BenchAllTelemetryResponse;
+          setBenchTelemetryState(nextBenchData);
+        }
 
-            const farmLevel = reading.farm_cm;
-            const canalLevel = reading.canal_cm;
-            const differential =
-              farmLevel === null || canalLevel === null
-                ? location.differentialLevelCm
-                : computeDifferential(farmLevel, canalLevel)!;
-            const rateOfRise = Number((reading.rate_farm * 60).toFixed(2));
-            const riskLevel: LocationData['riskLevel'] = reading.alerts.includes('SENSOR_FAULT')
-              ? 'SENSOR_FAULT'
-              : reading.alerts.includes('CRITICAL')
-              ? 'CRITICAL'
-              : reading.alerts.includes('BACKFLOW')
-              ? 'BACKFLOW_RISK'
-              : reading.alerts.includes('FAST_RISE')
-              ? 'WARNING'
-              : 'NORMAL';
-            const hydraulic = farmLevel === null || canalLevel === null
-              ? { hydraulicState: 'STEADY' as const, hydraulicReason: 'Pi sensor fault: waiting for valid levels.' }
-              : classifyHydraulicState(
-                  farmLevel,
-                  canalLevel,
-                  rateOfRise,
-                  0,
-                  differential < 0 ? 'REVERSED' : 'UNKNOWN',
-                  Math.max(0, location.totalChannelDepthCm - farmLevel)
-                );
-            const receivedAt = reading.receivedAt;
-            const history =
-              farmLevel === null || canalLevel === null
-                ? location.history
-                : (() => {
-                    const historyPoint = {
-                      timestamp: receivedAt,
-                      farmLevel,
-                      downstreamLevel: canalLevel,
-                      differential,
-                      flowVelocityMs: 0,
-                      dischargeLs: 0,
-                      hydraulicState: hydraulic.hydraulicState,
-                      riskLevel,
-                    };
-                    const existingLastPoint = location.history[location.history.length - 1];
-                    return existingLastPoint &&
-                      Date.parse(receivedAt) - Date.parse(existingLastPoint.timestamp) < 60_000
-                      ? [...location.history.slice(0, -1), historyPoint]
-                      : [...location.history.slice(-431), historyPoint];
-                  })();
-            const alertSummary = reading.alerts.length > 0
-              ? reading.alerts.join(', ')
-              : 'No active Pi alerts.';
+        const hasFreshPiStream =
+          Object.keys(nextPiReadings).length > 0 || Boolean(nextBenchData?.anyConnected);
 
-            return {
-              ...location,
-              farmSideSensor: {
-                ...location.farmSideSensor,
-                levelCm: farmLevel,
-                status: farmLevel === null ? 'FAULT' : 'OK',
-                lastReadingTime: receivedAt,
-              },
-              downstreamSensor: {
-                ...location.downstreamSensor,
-                levelCm: canalLevel,
-                status: canalLevel === null ? 'FAULT' : 'OK',
-                lastReadingTime: receivedAt,
-              },
-              differentialLevelCm: differential,
-              rateOfRiseCmHr: rateOfRise,
-              freeboardCm: farmLevel === null
-                ? location.freeboardCm
-                : Math.max(0, location.totalChannelDepthCm - farmLevel),
-              riskLevel,
-              riskReason: `Raspberry Pi status: ${alertSummary}`,
-              hydraulicState: hydraulic.hydraulicState,
-              hydraulicReason: hydraulic.hydraulicReason,
-              flowSensor: {
-                ...location.flowSensor,
-                velocityMs: 0,
-                dischargeM3s: 0,
-                dischargeLs: 0,
-                direction: 'UNKNOWN',
-                isDirectlyMeasured: false,
-                sensorTechnology: 'Not measured by this Raspberry Pi',
-                status: 'FAULT',
-              },
-              lastUpdated: receivedAt,
-              history,
-            };
-          })
-        );
-      } catch {
-        if (active) setPiTelemetryAvailable(false);
+        if (hasFreshPiStream && !manualBenchOptOutRef.current && !benchModeEnabled) {
+          setBenchModeEnabled(true);
+        }
+
+        if (
+          nextBenchData?.anyConnected &&
+          !manualBenchOptOutRef.current &&
+          !nextBenchData.nodes?.[benchTargetNodeKey]?.connected &&
+          nextBenchData.latestNodeKey &&
+          nextBenchData.nodes?.[nextBenchData.latestNodeKey]?.connected
+        ) {
+          setBenchTargetNodeKey(nextBenchData.latestNodeKey);
+        }
+
+        if (manualBenchOptOutRef.current && !benchModeEnabled) {
+          return;
+        }
+
+        const targetNodeCode = nodeKeyToNodeCode(benchTargetNodeKey);
+        const activeThresholds = thresholdsRef.current;
+
+        setLocations((previous) => {
+          let changed = false;
+          const next = previous.map((location) => {
+            // 1. Check /api/telemetry/bench for this node (when Bench Mode active or node connected)
+            const nodeKey = nodeCodeToNodeKey(location.nodeCode);
+            const benchNodeSummary = nextBenchData?.nodes?.[nodeKey];
+            const shouldApplyBench =
+              benchNodeSummary?.reading &&
+              (benchNodeSummary.connected ||
+                (benchModeEnabled && location.nodeCode === targetNodeCode));
+
+            if (shouldApplyBench && benchNodeSummary?.reading) {
+              const bReading = benchNodeSummary.reading;
+              if (benchLastAppliedRef.current[location.nodeCode] !== bReading.receivedAt) {
+                benchLastAppliedRef.current[location.nodeCode] = bReading.receivedAt;
+                changed = true;
+                return applyBenchTelemetryToLocation(location, bReading, activeThresholds);
+              }
+              return location;
+            }
+
+            // 2. Otherwise check /api/telemetry (authenticated Pi monitor pipeline)
+            const piReading = nextPiReadings[location.nodeCode];
+            if (piReading && piLastAppliedRef.current[location.nodeCode] !== piReading.receivedAt) {
+              piLastAppliedRef.current[location.nodeCode] = piReading.receivedAt;
+              changed = true;
+              return applyPiTelemetryToLocation(location, piReading, activeThresholds);
+            }
+
+            return location;
+          });
+          return changed ? next : previous;
+        });
       } finally {
         requestInFlight = false;
       }
     };
 
-    void pollTelemetry();
-    const timer = window.setInterval(() => void pollTelemetry(), 2000);
+    void pollAllPiTelemetry();
+    const pollIntervalMs = benchModeEnabled || benchTelemetryState?.anyConnected ? 1500 : 3000;
+    const timer = window.setInterval(() => void pollAllPiTelemetry(), pollIntervalMs);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [benchModeEnabled, benchTargetNodeKey, benchTelemetryState?.anyConnected]);
 
   // Synchronize area selection to location
   const handleSelectArea = (areaId: string | null) => {
@@ -307,10 +296,20 @@ export default function App() {
 
     const intervalMs = Math.max(1000, 3500 / simulationSpeed);
 
+    const targetBenchNodeCode = nodeKeyToNodeCode(benchTargetNodeKey);
+
     simulationTimerRef.current = setInterval(() => {
       simTicksRef.current += 1;
       setLocations((prevLocations) =>
         prevLocations.map((loc) => {
+          // Do not overwrite live Raspberry Pi hardware nodes with simulated drift
+          const isNodeLivePi =
+            (benchModeEnabled && loc.nodeCode === targetBenchNodeCode) ||
+            (loc.telemetrySource === 'PI_BENCH' && !manualBenchOptOutRef.current);
+          if (isNodeLivePi) {
+            return loc;
+          }
+
           if (loc.farmSideSensor.status === 'FAULT' || loc.farmSideSensor.levelCm === null) {
             return loc;
           }
@@ -467,7 +466,7 @@ export default function App() {
     return () => {
       if (simulationTimerRef.current) clearInterval(simulationTimerRef.current);
     };
-  }, [isSimulating, simulationSpeed, thresholds]);
+  }, [isSimulating, simulationSpeed, thresholds, benchModeEnabled, benchTargetNodeKey]);
 
   // ---------------- AUTOMATIC ALERTS FROM LIVE READINGS ----------------
   // When a node gets worse and reaches WARNING or above, raise an alert and log the
@@ -662,15 +661,69 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   });
 
+  // Toggle Bench Hardware Mode cleanly
+  const handleToggleBenchMode = (explicit?: boolean) => {
+    const next = typeof explicit === 'boolean' ? explicit : !benchModeEnabled;
+    setBenchModeEnabled(next);
+    if (!next) {
+      manualBenchOptOutRef.current = true;
+      benchLastAppliedRef.current = {};
+      piLastAppliedRef.current = {};
+      const targetCode = nodeKeyToNodeCode(benchTargetNodeKey);
+      setLocations((prev) =>
+        prev.map((loc) => {
+          if (loc.nodeCode === targetCode || loc.telemetrySource === 'PI_BENCH') {
+            const baseline = START_LOCATIONS.find((s) => s.id === loc.id);
+            return baseline
+              ? { ...baseline, telemetrySource: 'SIMULATION' }
+              : { ...loc, telemetrySource: 'SIMULATION' };
+          }
+          return loc;
+        })
+      );
+    } else {
+      manualBenchOptOutRef.current = false;
+      benchLastAppliedRef.current = {};
+      piLastAppliedRef.current = {};
+    }
+  };
+
+  const handleSelectBenchTargetNode = (nodeKey: string) => {
+    const normalized = nodeCodeToNodeKey(nodeKey);
+    manualBenchOptOutRef.current = false;
+    benchLastAppliedRef.current = {};
+    setBenchTargetNodeKey(normalized);
+    setBenchModeEnabled(true);
+    const targetCode = nodeKeyToNodeCode(normalized);
+    const match = locations.find((l) => l.nodeCode === targetCode);
+    if (match) {
+      handleSelectLocation(match.id);
+    }
+  };
+
   // Recalculate risks and blockages when thresholds change
   const handleSaveThresholds = (newThresholds: RiskThresholdConfig) => {
     setThresholds(newThresholds);
     setLocations((prev) =>
       prev.map((loc) => {
+        const evalFlowSensor =
+          loc.telemetrySource === 'PI_BENCH' && !loc.flowSensor.isDirectlyMeasured
+            ? {
+                ...loc.flowSensor,
+                velocityMs: Math.max(newThresholds.flowVelocityMinThresholdMs, 0.3),
+                direction:
+                  loc.differentialLevelCm <= 0 ? ('REVERSED' as const) : ('DOWNSTREAM' as const),
+                status:
+                  loc.farmSideSensor.status === 'FAULT' || loc.downstreamSensor.status === 'FAULT'
+                    ? ('FAULT' as const)
+                    : ('OK' as const),
+              }
+            : loc.flowSensor;
+
         const evalResult = evaluateLocationRisk(
           loc.farmSideSensor,
           loc.downstreamSensor,
-          loc.flowSensor,
+          evalFlowSensor,
           loc.rateOfRiseCmHr,
           loc.floatSwitch,
           loc.freeboardCm,
@@ -1212,6 +1265,8 @@ export default function App() {
     simTicksRef.current = 0;
     alertsBaselinedRef.current = false;
     demoTrendRef.current = startingTrends();
+    benchLastAppliedRef.current = {};
+    piLastAppliedRef.current = {};
     setToasts([]);
     setLocations(buildStartingLocations(INITIAL_LOCATIONS));
     setAlerts(INITIAL_ALERTS);
@@ -1416,6 +1471,12 @@ export default function App() {
         onToggleOfflineMode={handleToggleOfflineMode}
         pendingSyncCount={syncQueue.length}
         onOpenThresholdModal={() => setIsThresholdModalOpen(true)}
+        benchModeEnabled={benchModeEnabled}
+        onToggleBenchMode={handleToggleBenchMode}
+        benchTargetNodeKey={benchTargetNodeKey}
+        onSelectBenchTargetNode={handleSelectBenchTargetNode}
+        benchStatus={benchTelemetryState?.nodes?.[benchTargetNodeKey] ?? null}
+        benchAnyConnected={Boolean(benchTelemetryState?.anyConnected)}
       />
 
       {/* 3. Role-Based Navigation */}
@@ -1561,6 +1622,11 @@ export default function App() {
                 isOfflineMode={isOfflineMode}
                 activeScenarioName={activeScenarioName}
                 thresholds={thresholds}
+                benchModeEnabled={benchModeEnabled}
+                onToggleBenchMode={handleToggleBenchMode}
+                benchTargetNodeKey={benchTargetNodeKey}
+                onSelectBenchTargetNode={handleSelectBenchTargetNode}
+                benchStatus={benchTelemetryState?.nodes?.[benchTargetNodeKey] ?? null}
               />
             )}
 
@@ -1579,6 +1645,19 @@ export default function App() {
                 thresholds={thresholds}
                 piReading={piTelemetry[currentLocation.nodeCode]}
                 piTelemetryAvailable={piTelemetryAvailable}
+                benchModeEnabled={benchModeEnabled}
+                benchTargetNodeKey={benchTargetNodeKey}
+                benchStatus={
+                  benchTelemetryState?.nodes?.[nodeCodeToNodeKey(currentLocation.nodeCode)] ?? null
+                }
+                onToggleBenchForNode={(nodeKey) => {
+                  const currentTarget = nodeCodeToNodeKey(nodeKey);
+                  if (benchModeEnabled && currentTarget === benchTargetNodeKey) {
+                    handleToggleBenchMode(false);
+                  } else {
+                    handleSelectBenchTargetNode(currentTarget);
+                  }
+                }}
               />
             )}
 

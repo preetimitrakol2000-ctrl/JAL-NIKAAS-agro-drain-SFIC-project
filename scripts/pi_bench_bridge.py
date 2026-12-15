@@ -3,20 +3,28 @@
 Jal-Nikaas: Raspberry Pi Live Bench Hardware Telemetry Bridge
 =============================================================
 
-Reads two ultrasonic distance sensors (e.g., HC-SR04 / JSN-SR04T) mounted over
-bench-scale farm and downstream canal chambers, applies median filtering with
->60 ms inter-sensor spacing to eliminate acoustic cross-talk, converts measured
-air-gap distance into water level using datum mount offsets, drives local alert
-hardware (Green LED, Red LED, Buzzer), and POSTs JSON telemetry to the
-Jal-Nikaas Express server endpoint: POST /api/telemetry/bench.
+Reads two HC-SR04 ultrasonic distance sensors mounted over the two-box bench rig:
+  - Box A (Farm Side, 21 x 15 cm)
+  - Box B (Canal, 21 x 15 cm)
+connected by a tube with a clamp (sluice). Applies median filtering with >60 ms
+inter-sensor spacing to eliminate acoustic cross-talk, converts measured air-gap
+distance into water level using datum mount offsets, drives local status LEDs and
+active buzzer, and POSTs JSON telemetry to: POST /api/telemetry/bench.
 
-Default BCM GPIO Pinout:
-  - S1 (Farm-side ultrasonic):       TRIG = GPIO 17, ECHO = GPIO 27
-  - S2 (Downstream canal ultrasonic): TRIG = GPIO 22, ECHO = GPIO 23
-  - Green Status LED (Normal):        GPIO 24
-  - Red Status LED (Alert/Fault):     GPIO 25
-  - Piezo / Active Buzzer (Beacon):   GPIO 18
-  - Optional Float Switch (Active-L): GPIO 5  (enable with --float-gpio 5)
+Jal-Nikaas Wiring Guide Simple Pinout (BCM / Physical Pin):
+  - Sensor A / S1 (Farm Side, Box A):
+      TRIG = GPIO 17 (Pin 11)
+      ECHO = GPIO 27 (Pin 13) via 1 kOhm / 2.0 kOhm voltage divider
+  - Sensor B / S2 (Canal, Box B):
+      TRIG = GPIO 22 (Pin 15)
+      ECHO = GPIO 23 (Pin 16) via 1 kOhm / 2.0 kOhm voltage divider
+  - Green Status LED (Normal):    GPIO 24 (Pin 18) via 330 Ohm resistor
+  - Red Status LED (Alert/Fault): GPIO 25 (Pin 22) via 330 Ohm resistor
+  - Active Buzzer (Alarm):        GPIO 18 (Pin 12, <= 14 mA at 3.3 V direct, no transistor)
+  - Optional Float Switch:        Disabled by default (enable with --float-gpio <BCM>)
+
+Note: This simple bench rig has two ultrasonic sensors, two LEDs, and an active
+buzzer (no physical radar flow velocity sensor and no float switch in the base rig).
 
 Off-Pi Fallback:
   When RPi.GPIO / gpiozero are not available (or when --dry-run is passed),
@@ -265,7 +273,8 @@ class BenchHardwareDriver:
         return round((130.0 if sensor_id == "s1" else 144.0) + jitter, 2)
 
     def _mock_float_tripped(self) -> bool:
-        return self._current_mock_mode() == "critical"
+        # Simple two-box bench rig does not include a mechanical float switch by default
+        return self.float_gpio is not None and self._current_mock_mode() == "critical"
 
     def advance_mock_cycle(self) -> None:
         self._cycle_step += 1
@@ -305,6 +314,12 @@ def resolve_led_buzzer_state(
     """Determines (green_led, red_led, buzzer) from server riskPreview with local fail-safe fallback."""
     if server_response and isinstance(server_response.get("riskPreview"), dict):
         preview = server_response["riskPreview"]
+        if (
+            isinstance(preview.get("greenLedOn"), bool)
+            and isinstance(preview.get("redLedOn"), bool)
+            and isinstance(preview.get("buzzerOn"), bool)
+        ):
+            return preview["greenLedOn"], preview["redLedOn"], preview["buzzerOn"]
         risk = preview.get("riskLevel", "NORMAL")
         beacon = bool(preview.get("beaconActive", False))
         if risk == "NORMAL":
@@ -430,12 +445,23 @@ def main() -> int:
             if downstream_level_cm is None:
                 fault_reasons.append("S2 (GPIO22/23) echo timeout or out-of-range")
 
+            # Determine physical LED & active buzzer state from measured ultrasonic levels first,
+            # then confirm/apply with server response if available.
+            green_on, red_on, buzzer_on = resolve_led_buzzer_state(
+                None, farm_level_cm, downstream_level_cm, float_tripped
+            )
+
             payload: Dict[str, Any] = {
                 "nodeKey": args.node,
                 "farmLevelCm": farm_level_cm,
                 "downstreamLevelCm": downstream_level_cm,
+                "farmDistanceCm": s1_dist,
+                "downstreamDistanceCm": s2_dist,
                 "floatTripped": float_tripped,
                 "sensorFault": sensor_fault,
+                "greenLedOn": green_on,
+                "redLedOn": red_on,
+                "buzzerOn": buzzer_on,
                 "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             }
             if farm_level_cm is not None:

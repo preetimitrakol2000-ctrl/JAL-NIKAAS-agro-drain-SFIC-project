@@ -1,15 +1,16 @@
 /**
  * Jal-Nikaas: Live Raspberry Pi Bench Telemetry Adapter
  *
- * Maps incoming bench hardware payloads onto a LocationData record while feeding
- * all values through riskEngine.ts helpers (computeDifferential, computeRateOfRise,
- * evaluateLocationRisk, classifyHydraulicState, diagnoseBlockage, checkMitigationEligibility).
+ * Maps incoming bench hardware payloads (/api/telemetry/bench and /api/telemetry)
+ * onto a LocationData record using riskEngine.ts helpers without fabricating
+ * unmeasured flow/radar velocities, capacity estimates, or 72-hour history points.
  */
 
 import {
   BenchTelemetryReading,
-  FlowDirection,
+  FlowSensorData,
   LocationData,
+  PiTelemetryReading,
   RiskThresholdConfig,
 } from '../types';
 import {
@@ -17,7 +18,6 @@ import {
   checkMitigationEligibility,
   classifyHydraulicState,
   computeDifferential,
-  computeRateOfRise,
   diagnoseBlockage,
   evaluateLocationRisk,
 } from './riskEngine';
@@ -59,8 +59,8 @@ function isValidPhysicalLevel(val: number | null | undefined): val is number {
 }
 
 /**
- * Applies a live Raspberry Pi bench reading to a LocationData object using the
- * deterministic riskEngine.ts pipeline.
+ * Applies a live Raspberry Pi bench reading (/api/telemetry/bench) to a LocationData
+ * object using the deterministic riskEngine.ts pipeline.
  */
 export function applyBenchTelemetryToLocation(
   loc: LocationData,
@@ -76,24 +76,28 @@ export function applyBenchTelemetryToLocation(
   const farmValid = !explicitFault && isValidPhysicalLevel(rawFarm);
   const downValid = !explicitFault && isValidPhysicalLevel(rawDown);
 
-  const farmLevelNumber = typeof rawFarm === 'number' && Number.isFinite(rawFarm) ? Number(rawFarm.toFixed(1)) : null;
-  const downLevelNumber = typeof rawDown === 'number' && Number.isFinite(rawDown) ? Number(rawDown.toFixed(1)) : null;
+  const farmLevelNumber =
+    typeof rawFarm === 'number' && Number.isFinite(rawFarm) ? Number(rawFarm.toFixed(1)) : null;
+  const downLevelNumber =
+    typeof rawDown === 'number' && Number.isFinite(rawDown) ? Number(rawDown.toFixed(1)) : null;
 
   const updatedFarmSensor = {
     ...loc.farmSideSensor,
     levelCm: farmLevelNumber,
-    status: explicitFault || farmLevelNumber === null || !isValidPhysicalLevel(farmLevelNumber)
-      ? ('FAULT' as const)
-      : ('OK' as const),
+    status:
+      explicitFault || farmLevelNumber === null || !isValidPhysicalLevel(farmLevelNumber)
+        ? ('FAULT' as const)
+        : ('OK' as const),
     lastReadingTime: readingTimestamp,
   };
 
   const updatedDownstreamSensor = {
     ...loc.downstreamSensor,
     levelCm: downLevelNumber,
-    status: explicitFault || downLevelNumber === null || !isValidPhysicalLevel(downLevelNumber)
-      ? ('FAULT' as const)
-      : ('OK' as const),
+    status:
+      explicitFault || downLevelNumber === null || !isValidPhysicalLevel(downLevelNumber)
+        ? ('FAULT' as const)
+        : ('OK' as const),
     lastReadingTime: readingTimestamp,
   };
 
@@ -102,54 +106,62 @@ export function applyBenchTelemetryToLocation(
     updatedDownstreamSensor.levelCm
   );
 
-  // Determine flow velocity & direction:
-  // Use measured velocityMs if provided by the bench rig; otherwise infer nominal
-  // directional flow from the ultrasonic differential so stale simulated directions
-  // (such as REVERSED from an earlier demo preset) do not persist erroneously.
-  let velocityMs: number;
-  let direction: FlowDirection;
-  let isDirectlyMeasured = loc.flowSensor.isDirectlyMeasured;
+  // The two-box Raspberry Pi bench rig does NOT have a 24GHz radar / open-channel flow sensor.
+  // Only populate measured velocity if a caller explicitly supplies reading.velocityMs.
+  const hasDirectFlow =
+    typeof reading.velocityMs === 'number' && Number.isFinite(reading.velocityMs);
 
-  if (typeof reading.velocityMs === 'number' && Number.isFinite(reading.velocityMs)) {
-    velocityMs = Number(reading.velocityMs.toFixed(2));
-    if (velocityMs < 0 || (differential !== null && differential <= 0 && velocityMs <= 0)) {
-      direction = 'REVERSED';
-    } else if (velocityMs < thresholds.flowVelocityMinThresholdMs) {
-      direction = 'REDUCED';
-    } else {
-      direction = 'DOWNSTREAM';
-    }
-    isDirectlyMeasured = true;
-  } else if (farmValid && downValid && differential !== null) {
-    if (differential <= 0) {
-      velocityMs = -0.15;
-      direction = 'REVERSED';
-    } else if (differential < 4) {
-      velocityMs = 0.14;
-      direction = 'REDUCED';
-    } else {
-      velocityMs = Number(
-        Math.min(0.95, Math.max(0.25, Math.sqrt(differential / 100) * 0.85)).toFixed(2)
-      );
-      direction = 'DOWNSTREAM';
-    }
-    isDirectlyMeasured = false;
+  let updatedFlowSensor: FlowSensorData;
+  let evalFlowSensor: FlowSensorData;
+
+  if (hasDirectFlow) {
+    const vel = Number(reading.velocityMs!.toFixed(2));
+    const direction =
+      vel < 0 || (differential !== null && differential <= 0 && vel <= 0)
+        ? ('REVERSED' as const)
+        : vel < thresholds.flowVelocityMinThresholdMs
+        ? ('REDUCED' as const)
+        : ('DOWNSTREAM' as const);
+    const dischargeLs = Math.round(vel * 1000);
+    updatedFlowSensor = {
+      ...loc.flowSensor,
+      velocityMs: vel,
+      dischargeLs,
+      dischargeM3s: Number((dischargeLs / 1000).toFixed(2)),
+      direction,
+      isDirectlyMeasured: true,
+      status: explicitFault ? ('FAULT' as const) : ('OK' as const),
+    };
+    evalFlowSensor = updatedFlowSensor;
   } else {
-    velocityMs = 0;
-    direction = 'UNKNOWN';
-    isDirectlyMeasured = false;
+    updatedFlowSensor = {
+      ...loc.flowSensor,
+      velocityMs: 0,
+      dischargeLs: 0,
+      dischargeM3s: 0,
+      direction: 'UNKNOWN',
+      rateOfChangeVelocity: 0,
+      isDirectlyMeasured: false,
+      sensorTechnology: 'Not equipped on 2-box Pi bench rig',
+      status: 'FAULT',
+    };
+    // Virtual evaluation flow state derived purely from two-sensor head direction so
+    // evaluateLocationRisk does not misclassify a 2-sensor rig as a missing radar fault
+    // or trigger velocity-based blockage rules when no velocity sensor exists.
+    evalFlowSensor = {
+      ...loc.flowSensor,
+      velocityMs: Math.max(thresholds.flowVelocityMinThresholdMs, 0.3),
+      dischargeLs: 0,
+      dischargeM3s: 0,
+      direction:
+        differential !== null && differential <= 0
+          ? ('REVERSED' as const)
+          : ('DOWNSTREAM' as const),
+      isDirectlyMeasured: false,
+      sensorTechnology: 'Not equipped on 2-box Pi bench rig',
+      status: explicitFault ? ('FAULT' as const) : ('OK' as const),
+    };
   }
-
-  const dischargeLs = Math.round(velocityMs * 1000);
-  const updatedFlowSensor = {
-    ...loc.flowSensor,
-    velocityMs,
-    dischargeLs,
-    dischargeM3s: Number((dischargeLs / 1000).toFixed(2)),
-    direction,
-    isDirectlyMeasured,
-    status: explicitFault ? ('FAULT' as const) : ('OK' as const),
-  };
 
   const updatedFloatSwitch = reading.floatTripped
     ? {
@@ -166,54 +178,40 @@ export function applyBenchTelemetryToLocation(
       ? Math.max(0, Number(reading.freeboardCm.toFixed(1)))
       : farmLevelNumber !== null
       ? Math.max(0, Number((loc.totalChannelDepthCm - effectiveFarmForFreeboard).toFixed(1)))
-      : 0;
+      : loc.freeboardCm;
 
-  // Append valid telemetry point to history and compute rate-of-rise via riskEngine when omitted
-  let updatedHistory = loc.history;
-  if (farmValid && downValid && differential !== null) {
-    const lastHist = loc.history[loc.history.length - 1];
-    const shouldAppend =
-      !lastHist ||
-      lastHist.timestamp !== readingTimestamp ||
-      lastHist.farmLevel !== farmLevelNumber ||
-      lastHist.downstreamLevel !== downLevelNumber;
-
-    if (shouldAppend) {
-      updatedHistory = [
-        ...loc.history.slice(1),
-        {
-          timestamp: readingTimestamp,
-          farmLevel: farmLevelNumber!,
-          downstreamLevel: downLevelNumber!,
-          differential,
-          flowVelocityMs: velocityMs,
-          dischargeLs,
-          rainfallMm: lastHist?.rainfallMm ?? 0,
-        },
-      ];
-    }
-  }
+  // Rate of rise is only treated as active when genuinely supplied or computed from real timestamps
+  const rateOfRiseFromHardware =
+    reading.rateOfRiseFromHardware !== undefined
+      ? Boolean(reading.rateOfRiseFromHardware)
+      : typeof reading.rateOfRiseCmHr === 'number' && Number.isFinite(reading.rateOfRiseCmHr);
 
   const rateOfRiseCmHr =
-    typeof reading.rateOfRiseCmHr === 'number' && Number.isFinite(reading.rateOfRiseCmHr)
+    rateOfRiseFromHardware &&
+    typeof reading.rateOfRiseCmHr === 'number' &&
+    Number.isFinite(reading.rateOfRiseCmHr)
       ? Number(reading.rateOfRiseCmHr.toFixed(2))
-      : computeRateOfRise(updatedHistory);
+      : 0;
 
-  // Run full riskEngine.ts evaluation pipeline
+  // Run riskEngine.ts evaluation pipeline
   const evalResult = evaluateLocationRisk(
     updatedFarmSensor,
     updatedDownstreamSensor,
-    updatedFlowSensor,
+    evalFlowSensor,
     rateOfRiseCmHr,
     updatedFloatSwitch,
     freeboardCm,
     thresholds
   );
 
-  const riskReason =
-    evalResult.riskLevel === 'SENSOR_FAULT' && reading.faultReason
-      ? `${evalResult.reason} (${reading.faultReason})`
-      : evalResult.reason;
+  let riskReason = evalResult.reason;
+  if (evalResult.riskLevel === 'SENSOR_FAULT' && reading.faultReason) {
+    riskReason = `${evalResult.reason} (${reading.faultReason})`;
+  } else if (!hasDirectFlow && evalResult.riskLevel === 'NORMAL' && farmValid && downValid) {
+    riskReason = `Box A (Farm Side) level (${farmLevelNumber} cm) is +${differential} cm above Box B (Canal) (${downLevelNumber} cm). Normal gravity drainage condition.`;
+  } else if (!hasDirectFlow && evalResult.riskLevel === 'DANGER' && differential !== null && differential <= 0) {
+    riskReason = `Box B (Canal) level (${downLevelNumber} cm) meets or exceeds Box A (Farm Side) (${farmLevelNumber} cm) by ${Math.abs(differential)} cm. Backflow risk through connecting sluice tube.`;
+  }
 
   const hydraulicResult =
     farmValid && downValid
@@ -221,8 +219,8 @@ export function applyBenchTelemetryToLocation(
           farmLevelNumber!,
           downLevelNumber!,
           rateOfRiseCmHr,
-          velocityMs,
-          direction,
+          evalFlowSensor.velocityMs,
+          evalFlowSensor.direction,
           freeboardCm
         )
       : {
@@ -232,8 +230,17 @@ export function applyBenchTelemetryToLocation(
             'Live Pi bench sensor fault or out-of-range reading; hydraulic state unverified.',
         };
 
+  let hydraulicReason = hydraulicResult.hydraulicReason;
+  if (!hasDirectFlow && farmValid && downValid && differential !== null) {
+    if (hydraulicResult.hydraulicState === 'BACKFLOWING') {
+      hydraulicReason = `Box B (Canal: ${downLevelNumber} cm) ≥ Box A (Farm Side: ${farmLevelNumber} cm). Backflow gradient (${differential} cm).`;
+    } else if (hydraulicResult.hydraulicState === 'STEADY') {
+      hydraulicReason = `Box A (Farm Side: ${farmLevelNumber} cm) > Box B (Canal: ${downLevelNumber} cm) by +${differential} cm; gravity drainage condition.`;
+    }
+  }
+
   const diag =
-    farmValid && downValid && differential !== null
+    hasDirectFlow && farmValid && downValid && differential !== null
       ? diagnoseBlockage(
           loc.nodeCode,
           loc.localityName,
@@ -243,8 +250,8 @@ export function applyBenchTelemetryToLocation(
           farmLevelNumber!,
           downLevelNumber!,
           differential,
-          velocityMs,
-          dischargeLs,
+          updatedFlowSensor.velocityMs,
+          updatedFlowSensor.dischargeLs,
           rateOfRiseCmHr,
           thresholds
         )
@@ -255,7 +262,7 @@ export function applyBenchTelemetryToLocation(
       ? checkMitigationEligibility(
           farmLevelNumber!,
           differential,
-          velocityMs,
+          evalFlowSensor.velocityMs,
           rateOfRiseCmHr,
           thresholds
         )
@@ -272,22 +279,54 @@ export function applyBenchTelemetryToLocation(
       ? Math.min(100, Math.max(0, Math.round((farmLevelNumber / loc.totalChannelDepthCm) * 100)))
       : loc.channelCapacityPct;
 
+  const farmDistRaw =
+    typeof reading.farmDistanceCm === 'number' && Number.isFinite(reading.farmDistanceCm)
+      ? Number(reading.farmDistanceCm.toFixed(1))
+      : null;
+  const downDistRaw =
+    typeof reading.downstreamDistanceCm === 'number' && Number.isFinite(reading.downstreamDistanceCm)
+      ? Number(reading.downstreamDistanceCm.toFixed(1))
+      : null;
+
   const rawSensorDistanceCm =
-    farmValid && farmLevelNumber !== null
+    farmDistRaw !== null
+      ? farmDistRaw
+      : farmValid && farmLevelNumber !== null
       ? Math.max(0, Number((loc.totalChannelDepthCm - farmLevelNumber).toFixed(1)))
       : loc.rawSensorDistanceCm;
 
   const sluiceGateStatus =
     differential !== null && differential <= 0
       ? ('CLOSED' as const)
-      : diag.severity === 'SEVERE_BLOCKAGE' || diag.severity === 'CRITICAL_FAILURE'
-      ? ('CHOKED' as const)
       : ('OPEN' as const);
+
+  const greenLedOn =
+    typeof reading.greenLedOn === 'boolean'
+      ? reading.greenLedOn
+      : evalResult.riskLevel === 'NORMAL';
+  const redLedOn =
+    typeof reading.redLedOn === 'boolean'
+      ? reading.redLedOn
+      : evalResult.riskLevel !== 'NORMAL';
+  const buzzerOn =
+    typeof reading.buzzerOn === 'boolean'
+      ? reading.buzzerOn
+      : evalResult.riskLevel !== 'SENSOR_FAULT' && shouldBeaconBeOn;
 
   return {
     ...loc,
     telemetrySource: 'PI_BENCH',
     rawSensorDistanceCm,
+    benchRawDistancesCm: {
+      farmCm: farmDistRaw,
+      downstreamCm: downDistRaw,
+    },
+    benchHardwareState: {
+      greenLedOn,
+      redLedOn,
+      buzzerOn,
+      rateOfRiseFromHardware,
+    },
     freeboardCm,
     channelCapacityPct,
     farmSideSensor: updatedFarmSensor,
@@ -299,18 +338,101 @@ export function applyBenchTelemetryToLocation(
     riskLevel: evalResult.riskLevel,
     riskReason,
     hydraulicState: hydraulicResult.hydraulicState,
-    hydraulicReason: hydraulicResult.hydraulicReason,
+    hydraulicReason,
     blockageDiagnosis: diag,
     sluiceGateStatus,
     beaconState: {
       ...loc.beaconState,
       isActive: shouldBeaconBeOn,
       mode: shouldBeaconBeOn ? 'FLASHING_RED' : 'OFF',
-      buzzerActive: evalResult.shouldActivateBeacon,
+      buzzerActive: buzzerOn,
       activatedAt: shouldBeaconBeOn ? loc.beaconState.activatedAt || readingTimestamp : undefined,
-      lastMitigatedAt: !shouldBeaconBeOn && loc.beaconState.isActive ? readingTimestamp : loc.beaconState.lastMitigatedAt,
+      lastMitigatedAt:
+        !shouldBeaconBeOn && loc.beaconState.isActive
+          ? readingTimestamp
+          : loc.beaconState.lastMitigatedAt,
     },
     lastUpdated: reading.receivedAt || readingTimestamp,
-    history: updatedHistory,
+    // Keep historical array untouched rather than appending bench samples into the 72h simulated curve.
+    history: loc.history,
+  };
+}
+
+/**
+ * Adapts a PiTelemetryReading (from GET /api/telemetry via raspberry_pi/website_telemetry.py)
+ * through the unified bench telemetry model so both Pi pipelines drive identical strict UI state.
+ */
+export function applyPiTelemetryToLocation(
+  loc: LocationData,
+  piReading: PiTelemetryReading,
+  thresholds: RiskThresholdConfig = DEFAULT_THRESHOLDS
+): LocationData {
+  const rateCmHr = Number((piReading.rate_farm * 60).toFixed(2));
+  const sensorFault =
+    piReading.alerts.includes('SENSOR_FAULT') ||
+    piReading.farm_cm === null ||
+    piReading.canal_cm === null;
+
+  const benchAdapted: BenchTelemetryReading = {
+    nodeKey: nodeCodeToNodeKey(piReading.nodeCode),
+    nodeCode: piReading.nodeCode,
+    farmLevelCm: piReading.farm_cm,
+    downstreamLevelCm: piReading.canal_cm,
+    differentialCm: piReading.diff_cm,
+    rateOfRiseCmHr: rateCmHr,
+    rateOfRiseFromHardware: true,
+    sensorFault,
+    faultReason: sensorFault ? 'Pi ultrasonic sensor fault reported' : undefined,
+    timestamp: piReading.receivedAt,
+    receivedAt: piReading.receivedAt,
+  };
+
+  const base = applyBenchTelemetryToLocation(loc, benchAdapted, thresholds);
+
+  // Honor explicit alert flags sent by the Pi monitor script if stricter than threshold preview
+  let riskLevel = base.riskLevel;
+  if (piReading.alerts.includes('SENSOR_FAULT') || sensorFault) {
+    riskLevel = 'SENSOR_FAULT';
+  } else if (piReading.alerts.includes('CRITICAL') && riskLevel !== 'CRITICAL') {
+    riskLevel = 'CRITICAL';
+  } else if (
+    piReading.alerts.includes('BACKFLOW') &&
+    riskLevel !== 'CRITICAL' &&
+    riskLevel !== 'DANGER'
+  ) {
+    riskLevel = 'BACKFLOW_RISK';
+  } else if (
+    piReading.alerts.includes('FAST_RISE') &&
+    riskLevel === 'NORMAL'
+  ) {
+    riskLevel = 'WARNING';
+  }
+
+  const alertActive = riskLevel !== 'NORMAL';
+  const buzzerActive =
+    riskLevel === 'CRITICAL' ||
+    riskLevel === 'DANGER' ||
+    riskLevel === 'BACKFLOW_RISK' ||
+    base.beaconState.buzzerActive;
+
+  return {
+    ...base,
+    riskLevel,
+    riskReason:
+      piReading.alerts.length > 0
+        ? `Raspberry Pi alerts: ${piReading.alerts.join(', ')}`
+        : base.riskReason,
+    benchHardwareState: {
+      greenLedOn: !alertActive,
+      redLedOn: alertActive,
+      buzzerOn: buzzerActive,
+      rateOfRiseFromHardware: true,
+    },
+    beaconState: {
+      ...base.beaconState,
+      isActive: buzzerActive,
+      mode: buzzerActive ? 'FLASHING_RED' : 'OFF',
+      buzzerActive,
+    },
   };
 }
