@@ -337,6 +337,15 @@ export const FarmerHomeView: React.FC<FarmerHomeViewProps> = ({
               </option>
             ))}
           </select>
+          {location.telemetrySource === 'PI_BENCH' && (
+            <span
+              className="shrink-0 rounded-full border px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wide"
+              style={{ borderColor: c.ink, color: c.ink }}
+              title="Live Raspberry Pi bench sensor reading"
+            >
+              LIVE PI
+            </span>
+          )}
         </div>
 
         {fullScreen && onLanguageChange && (

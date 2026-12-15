@@ -3,8 +3,9 @@
  */
 
 import React from 'react';
-import { Language, UserRole } from '../types';
+import { BenchNodeTelemetrySummary, Language, UserRole } from '../types';
 import { getTranslation } from '../utils/i18n';
+import { BENCH_NODE_KEYS } from '../utils/benchTelemetry';
 import {
   Waves,
   Play,
@@ -16,7 +17,7 @@ import {
   Sliders,
   Globe,
   RotateCcw,
-  RefreshCw,
+  Cpu,
 } from 'lucide-react';
 
 interface HeaderProps {
@@ -36,6 +37,12 @@ interface HeaderProps {
   onOpenThresholdModal: () => void;
   currentGeohash?: string;
   onNavigateToCalamity?: () => void;
+  benchModeEnabled?: boolean;
+  onToggleBenchMode?: (enabled?: boolean) => void;
+  benchTargetNodeKey?: string;
+  onSelectBenchTargetNode?: (nodeKey: string) => void;
+  benchStatus?: BenchNodeTelemetrySummary | null;
+  benchAnyConnected?: boolean;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -55,8 +62,17 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleOfflineMode,
   pendingSyncCount,
   onOpenThresholdModal,
+  benchModeEnabled = false,
+  onToggleBenchMode,
+  benchTargetNodeKey = 'N1',
+  onSelectBenchTargetNode,
+  benchStatus = null,
+  benchAnyConnected = false,
 }) => {
   const isFarmer = currentRole === 'farmer';
+  const benchConnected = Boolean(benchStatus?.connected);
+  const benchStale = benchStatus?.status === 'stale';
+  const ageSec = benchStatus?.ageMs != null ? Math.round(benchStatus.ageMs / 1000) : null;
   return (
     <header className="border-b border-emerald-950/20 bg-slate-900 text-slate-100 shadow-md">
       {/* Top Identity Row */}
@@ -102,6 +118,29 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* Right Action Tools: Language, Offline Mode, Threshold Settings */}
         <div className="flex flex-wrap items-center gap-2.5">
+          {/* Compact Pi Bench indicator in Farmer View when active or detected */}
+          {isFarmer && onToggleBenchMode && (benchModeEnabled || benchAnyConnected) && (
+            <button
+              type="button"
+              onClick={() => onToggleBenchMode()}
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold border transition-all ${
+                benchModeEnabled
+                  ? benchConnected
+                    ? 'bg-emerald-900/60 text-emerald-200 border-emerald-500/60'
+                    : 'bg-sky-900/60 text-sky-200 border-sky-500/60'
+                  : 'bg-slate-800 text-emerald-300 border-emerald-600/50 hover:bg-slate-700'
+              }`}
+              title="Switch between Simulated Telemetry and Live Raspberry Pi Bench Telemetry"
+            >
+              <Cpu className="h-3.5 w-3.5" />
+              <span>
+                {benchModeEnabled
+                  ? `Live Pi (${benchTargetNodeKey})`
+                  : `Pi Stream (${benchTargetNodeKey})`}
+              </span>
+            </button>
+          )}
+
           {/* Offline-First Gateway Mode Toggle */}
           {!isFarmer && (<button
             onClick={onToggleOfflineMode}
@@ -211,6 +250,69 @@ export const Header: React.FC<HeaderProps> = ({
                 </button>
               ))}
             </div>
+
+            {/* Bench Hardware Mode Toggle & Status Indicator */}
+            {onToggleBenchMode && (
+              <div className="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/90 px-2 py-1">
+                <button
+                  type="button"
+                  onClick={() => onToggleBenchMode()}
+                  className={`flex items-center gap-1.5 rounded px-2 py-0.5 text-[11px] font-bold transition-colors ${
+                    benchModeEnabled
+                      ? 'bg-emerald-700 text-white shadow-xs'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white'
+                  }`}
+                  title="Switch target node between Simulated Telemetry and Live Pi Bench Telemetry (pauses simulation drift on active bench node)"
+                >
+                  <Cpu className="h-3 w-3" />
+                  <span>{benchModeEnabled ? 'Live Pi Bench' : 'Bench Mode: Off'}</span>
+                </button>
+
+                {onSelectBenchTargetNode && (
+                  <select
+                    value={benchTargetNodeKey}
+                    onChange={(e) => onSelectBenchTargetNode(e.target.value)}
+                    aria-label="Bench hardware target node"
+                    className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] font-bold text-slate-200 focus:outline-emerald-500"
+                  >
+                    {BENCH_NODE_KEYS.map((key) => (
+                      <option key={key} value={key}>
+                        {key}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <span
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                    benchConnected
+                      ? 'bg-emerald-950/90 text-emerald-300 border border-emerald-700/60'
+                      : benchStale
+                      ? 'bg-amber-950/80 text-amber-300 border border-amber-700/60'
+                      : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      benchConnected
+                        ? 'bg-emerald-400 animate-pulse'
+                        : benchStale
+                        ? 'bg-amber-400'
+                        : 'bg-slate-500'
+                    }`}
+                  />
+                  {benchConnected
+                    ? `Pi Connected${ageSec !== null ? ` (${ageSec}s)` : ''}`
+                    : benchStale
+                    ? 'Pi Stale'
+                    : benchModeEnabled
+                    ? 'Waiting for Pi'
+                    : benchAnyConnected
+                    ? 'Pi Stream Ready'
+                    : 'Simulated'}
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Quick Hydraulic Scenario Triggers */}

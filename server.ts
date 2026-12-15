@@ -1033,6 +1033,321 @@ app.post('/api/panchayat/action', (req: Request, res: Response) => {
   });
 });
 
+// ---------------- LIVE BENCH HARDWARE TELEMETRY BRIDGE ----------------
+
+const BENCH_CONNECTION_WINDOW_MS = 15_000; // Connected if updated within 15 seconds
+const BENCH_STALE_WINDOW_MS = 60_000;
+const BENCH_HISTORY_LIMIT = 30;
+const BENCH_NODE_KEYS = ['N1', 'N2', 'N3', 'N4', 'N5', 'N6', 'N7', 'N8', 'N9', 'N10', 'N11', 'N12'];
+
+interface BenchStoredReading {
+  nodeKey: string;
+  nodeCode: string;
+  farmLevelCm: number | null;
+  downstreamLevelCm: number | null;
+  differentialCm: number | null;
+  rateOfRiseCmHr: number;
+  freeboardCm?: number;
+  floatTripped?: boolean;
+  velocityMs?: number;
+  sensorFault?: boolean;
+  faultReason?: string;
+  timestamp: string;
+  receivedAt: string;
+}
+
+interface BenchNodeEntry {
+  reading: BenchStoredReading;
+  receivedAtMs: number;
+}
+
+const benchLatestByNode = new Map<string, BenchNodeEntry>();
+const benchHistoryByNode = new Map<string, Array<{ timestamp: string; farmLevel: number; downstreamLevel: number | null }>>();
+let lastBenchNodeKey: string | null = null;
+
+function resolveBenchNode(rawKey: unknown) {
+  const keyStr =
+    rawKey === undefined || rawKey === null || rawKey === ''
+      ? 'N1'
+      : typeof rawKey === 'string'
+      ? rawKey.trim().toUpperCase()
+      : null;
+
+  if (!keyStr || keyStr.length > 16 || !/^[A-Z0-9-]+$/.test(keyStr)) {
+    return null;
+  }
+
+  return NODE_HASH_REGISTRY[keyStr] || null;
+}
+
+function parseOptionalNullableNumber(value: unknown): { valid: boolean; value: number | null | undefined } {
+  if (value === undefined) return { valid: true, value: undefined };
+  if (value === null) return { valid: true, value: null };
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return { valid: true, value: Number(value.toFixed(2)) };
+  }
+  return { valid: false, value: undefined };
+}
+
+function computeBenchRateOfRise(
+  history: Array<{ timestamp: string; farmLevel: number }>
+): number {
+  if (!history || history.length < 2) return 0;
+  const sorted = [...history].sort(
+    (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+  );
+  const latest = sorted[sorted.length - 1];
+  const previous = sorted[Math.max(0, sorted.length - 4)];
+  const timeDiffHours =
+    (new Date(latest.timestamp).getTime() - new Date(previous.timestamp).getTime()) / (1000 * 60 * 60);
+  if (timeDiffHours <= 0) return 0;
+  return Number(((latest.farmLevel - previous.farmLevel) / timeDiffHours).toFixed(2));
+}
+
+function computeBenchConnectionState(entry: BenchNodeEntry | undefined, nowMs: number) {
+  if (!entry) {
+    return {
+      connected: false,
+      status: 'disconnected' as const,
+      ageMs: null,
+    };
+  }
+  const ageMs = Math.max(0, nowMs - entry.receivedAtMs);
+  if (ageMs <= BENCH_CONNECTION_WINDOW_MS) {
+    return { connected: true, status: 'connected' as const, ageMs };
+  }
+  if (ageMs <= BENCH_STALE_WINDOW_MS) {
+    return { connected: false, status: 'stale' as const, ageMs };
+  }
+  return { connected: false, status: 'disconnected' as const, ageMs };
+}
+
+function computeBenchRiskPreview(reading: BenchStoredReading) {
+  const farm = reading.farmLevelCm;
+  const down = reading.downstreamLevelCm;
+  const fault =
+    Boolean(reading.sensorFault) ||
+    farm === null ||
+    down === null ||
+    farm < 0 ||
+    farm > 450 ||
+    down < 0 ||
+    down > 450;
+
+  if (fault) {
+    return { riskLevel: 'SENSOR_FAULT', beaconActive: false };
+  }
+  if (reading.floatTripped || farm >= 75 || (reading.freeboardCm !== undefined && reading.freeboardCm <= 10)) {
+    return { riskLevel: 'CRITICAL', beaconActive: true };
+  }
+  const diff = reading.differentialCm ?? farm - down;
+  if (diff <= 0 || reading.rateOfRiseCmHr >= 8.0 || (reading.velocityMs !== undefined && reading.velocityMs < 0)) {
+    return { riskLevel: 'DANGER', beaconActive: true };
+  }
+  if (diff > 18 && reading.velocityMs !== undefined && reading.velocityMs < 0.15) {
+    return { riskLevel: 'DANGER', beaconActive: true };
+  }
+  if (farm >= 50 || reading.rateOfRiseCmHr >= 4.0) {
+    return { riskLevel: 'WARNING', beaconActive: false };
+  }
+  return { riskLevel: 'NORMAL', beaconActive: false };
+}
+
+/**
+ * POST /api/telemetry/bench
+ * Accepts JSON payloads from a local Raspberry Pi bench rig.
+ */
+app.post('/api/telemetry/bench', (req: Request, res: Response) => {
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return res.status(400).json({ success: false, message: 'JSON object payload required.' });
+  }
+
+  const node = resolveBenchNode(body.nodeKey);
+  if (!node) {
+    return res.status(400).json({
+      success: false,
+      message: 'Unknown or invalid nodeKey. Expected N1..N12 or JN-001..JN-012.',
+    });
+  }
+
+  const farmParsed = parseOptionalNullableNumber(body.farmLevelCm);
+  const downParsed = parseOptionalNullableNumber(body.downstreamLevelCm);
+  const rateParsed = parseOptionalNullableNumber(body.rateOfRiseCmHr);
+  const freeboardParsed = parseOptionalNullableNumber(body.freeboardCm);
+  const velocityParsed = parseOptionalNullableNumber(body.velocityMs);
+
+  if (!farmParsed.valid || !downParsed.valid || !rateParsed.valid || !freeboardParsed.valid || !velocityParsed.valid) {
+    return res.status(400).json({
+      success: false,
+      message: 'Numeric telemetry fields must be finite numbers or null.',
+    });
+  }
+
+  if (body.floatTripped !== undefined && typeof body.floatTripped !== 'boolean') {
+    return res.status(400).json({ success: false, message: 'floatTripped must be a boolean.' });
+  }
+  if (body.sensorFault !== undefined && typeof body.sensorFault !== 'boolean') {
+    return res.status(400).json({ success: false, message: 'sensorFault must be a boolean.' });
+  }
+  if (body.faultReason !== undefined && body.faultReason !== null && typeof body.faultReason !== 'string') {
+    return res.status(400).json({ success: false, message: 'faultReason must be a string.' });
+  }
+
+  let timestampIso: string;
+  if (body.timestamp === undefined || body.timestamp === null || body.timestamp === '') {
+    timestampIso = new Date().toISOString();
+  } else if (typeof body.timestamp === 'string' && !Number.isNaN(Date.parse(body.timestamp))) {
+    timestampIso = new Date(body.timestamp).toISOString();
+  } else {
+    return res.status(400).json({ success: false, message: 'timestamp must be a valid ISO date string.' });
+  }
+
+  const nowMs = Date.now();
+  const receivedAt = new Date(nowMs).toISOString();
+  const farmLevelCm = farmParsed.value === undefined ? null : farmParsed.value;
+  const downstreamLevelCm = downParsed.value === undefined ? null : downParsed.value;
+  const differentialCm =
+    farmLevelCm !== null && downstreamLevelCm !== null
+      ? Number((farmLevelCm - downstreamLevelCm).toFixed(1))
+      : null;
+
+  const existingHistory = benchHistoryByNode.get(node.key) || [];
+  const isFarmInPhysicalRange =
+    !body.sensorFault && farmLevelCm !== null && farmLevelCm >= 0 && farmLevelCm <= 450;
+
+  const updatedHistory = isFarmInPhysicalRange
+    ? [
+        ...existingHistory.slice(-(BENCH_HISTORY_LIMIT - 1)),
+        {
+          timestamp: timestampIso,
+          farmLevel: farmLevelCm,
+          downstreamLevel: downstreamLevelCm,
+        },
+      ]
+    : existingHistory;
+
+  benchHistoryByNode.set(node.key, updatedHistory);
+
+  const computedRate =
+    rateParsed.value !== undefined && rateParsed.value !== null
+      ? Number(rateParsed.value.toFixed(2))
+      : computeBenchRateOfRise(updatedHistory);
+
+  const computedFreeboard =
+    freeboardParsed.value !== undefined && freeboardParsed.value !== null
+      ? Math.max(0, Number(freeboardParsed.value.toFixed(1)))
+      : farmLevelCm !== null
+      ? Math.max(0, Number((node.channelCapacityCm - farmLevelCm).toFixed(1)))
+      : undefined;
+
+  const faultReason =
+    typeof body.faultReason === 'string' && body.faultReason.trim().length > 0
+      ? body.faultReason.trim().slice(0, 240)
+      : undefined;
+
+  const reading: BenchStoredReading = {
+    nodeKey: node.key,
+    nodeCode: node.nodeCode,
+    farmLevelCm,
+    downstreamLevelCm,
+    differentialCm,
+    rateOfRiseCmHr: computedRate,
+    ...(computedFreeboard !== undefined ? { freeboardCm: computedFreeboard } : {}),
+    ...(body.floatTripped !== undefined ? { floatTripped: body.floatTripped } : {}),
+    ...(velocityParsed.value !== undefined && velocityParsed.value !== null
+      ? { velocityMs: Number(velocityParsed.value.toFixed(2)) }
+      : {}),
+    ...(body.sensorFault !== undefined ? { sensorFault: body.sensorFault } : {}),
+    ...(faultReason ? { faultReason } : {}),
+    timestamp: timestampIso,
+    receivedAt,
+  };
+
+  benchLatestByNode.set(node.key, { reading, receivedAtMs: nowMs });
+  lastBenchNodeKey = node.key;
+
+  const riskPreview = computeBenchRiskPreview(reading);
+
+  return res.json({
+    success: true,
+    connected: true,
+    status: 'connected',
+    reading,
+    riskPreview,
+  });
+});
+
+/**
+ * GET /api/telemetry/bench
+ * Returns latest stored bench readings and connection statuses across nodes.
+ */
+app.get('/api/telemetry/bench', (_req: Request, res: Response) => {
+  const nowMs = Date.now();
+  const nodes: Record<string, any> = {};
+  const activeNodeKeys: string[] = [];
+
+  for (const key of BENCH_NODE_KEYS) {
+    const nodeMeta = NODE_HASH_REGISTRY[key];
+    const entry = benchLatestByNode.get(key);
+    const conn = computeBenchConnectionState(entry, nowMs);
+    if (conn.connected) activeNodeKeys.push(key);
+    nodes[key] = {
+      nodeKey: key,
+      nodeCode: nodeMeta.nodeCode,
+      connected: conn.connected,
+      status: conn.status,
+      ageMs: conn.ageMs,
+      reading: entry ? entry.reading : null,
+      historyCount: (benchHistoryByNode.get(key) || []).length,
+    };
+  }
+
+  const latestEntry = lastBenchNodeKey ? benchLatestByNode.get(lastBenchNodeKey) : undefined;
+
+  return res.json({
+    success: true,
+    connectionWindowMs: BENCH_CONNECTION_WINDOW_MS,
+    serverTime: new Date(nowMs).toISOString(),
+    anyConnected: activeNodeKeys.length > 0,
+    activeNodeKeys,
+    latestNodeKey: lastBenchNodeKey,
+    latest: latestEntry ? latestEntry.reading : null,
+    nodes,
+  });
+});
+
+/**
+ * GET /api/telemetry/bench/:nodeKey
+ * Returns the latest stored bench reading and connection status for a specific node.
+ */
+app.get('/api/telemetry/bench/:nodeKey', (req: Request, res: Response) => {
+  const node = resolveBenchNode(req.params.nodeKey);
+  if (!node) {
+    return res.status(404).json({
+      success: false,
+      message: `Node key '${req.params.nodeKey}' not found.`,
+    });
+  }
+
+  const nowMs = Date.now();
+  const entry = benchLatestByNode.get(node.key);
+  const conn = computeBenchConnectionState(entry, nowMs);
+  const history = benchHistoryByNode.get(node.key) || [];
+
+  return res.json({
+    success: true,
+    connectionWindowMs: BENCH_CONNECTION_WINDOW_MS,
+    nodeKey: node.key,
+    nodeCode: node.nodeCode,
+    connected: conn.connected,
+    status: conn.status,
+    ageMs: conn.ageMs,
+    reading: entry ? entry.reading : null,
+    history,
+  });
+});
+
 // ---------------- VITE MIDDLEWARE & STATIC ASSETS ----------------
 
 async function startServer() {

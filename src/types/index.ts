@@ -332,6 +332,7 @@ export interface LocationData {
   sluiceGateStatus: 'OPEN' | 'PARTIAL' | 'CLOSED' | 'CHOKED';
   canalType: 'MAIN_OUTFALL' | 'BRANCH_DRAIN' | 'FIELD_COLLECTOR' | 'SIPHON_CULVERT';
   elevationMeters: number;
+  telemetrySource?: TelemetrySource;
 }
 
 export interface FarmerRecord {
@@ -489,4 +490,59 @@ export interface RiskThresholdConfig {
   beaconClearanceHoldSec: number;
   staleDataTimeoutMinutes: number;
 }
+
+export type TelemetrySource = 'SIMULATION' | 'PI_BENCH';
+
+export type BenchConnectionStatus = 'connected' | 'stale' | 'disconnected';
+
+export interface BenchTelemetryPayload {
+  nodeKey?: string;
+  farmLevelCm: number | null;
+  downstreamLevelCm: number | null;
+  rateOfRiseCmHr?: number;
+  freeboardCm?: number;
+  floatTripped?: boolean;
+  velocityMs?: number;
+  sensorFault?: boolean;
+  faultReason?: string;
+  timestamp?: string;
+}
+
+export interface BenchTelemetryReading {
+  nodeKey: string;
+  nodeCode: string;
+  farmLevelCm: number | null;
+  downstreamLevelCm: number | null;
+  differentialCm: number | null;
+  rateOfRiseCmHr: number;
+  freeboardCm?: number;
+  floatTripped?: boolean;
+  velocityMs?: number;
+  sensorFault?: boolean;
+  faultReason?: string;
+  timestamp: string;
+  receivedAt: string;
+}
+
+export interface BenchNodeTelemetrySummary {
+  nodeKey: string;
+  nodeCode: string;
+  connected: boolean;
+  status: BenchConnectionStatus;
+  ageMs: number | null;
+  reading: BenchTelemetryReading | null;
+  historyCount: number;
+}
+
+export interface BenchAllTelemetryResponse {
+  success: boolean;
+  connectionWindowMs: number;
+  serverTime: string;
+  anyConnected: boolean;
+  activeNodeKeys: string[];
+  latestNodeKey: string | null;
+  latest: BenchTelemetryReading | null;
+  nodes: Record<string, BenchNodeTelemetrySummary>;
+}
+
 

@@ -11,6 +11,7 @@ import {
   CommunicationLogItem,
   Language,
   RiskThresholdConfig,
+  BenchNodeTelemetrySummary,
 } from '../../types';
 import { getTranslation } from '../../utils/i18n';
 import { WaterLevelChart } from '../charts/WaterLevelChart';
@@ -55,6 +56,11 @@ interface OverviewViewProps {
   isOfflineMode: boolean;
   activeScenarioName?: string | null;
   thresholds?: RiskThresholdConfig;
+  benchModeEnabled?: boolean;
+  onToggleBenchMode?: (enabled?: boolean) => void;
+  benchTargetNodeKey?: string;
+  onSelectBenchTargetNode?: (nodeKey: string) => void;
+  benchStatus?: BenchNodeTelemetrySummary | null;
 }
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
@@ -76,6 +82,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   isOfflineMode,
   activeScenarioName,
   thresholds,
+  benchModeEnabled = false,
+  onToggleBenchMode,
+  benchTargetNodeKey = 'N1',
+  onSelectBenchTargetNode,
+  benchStatus = null,
 }) => {
   const [showScenarioDrawer, setShowScenarioDrawer] = useState(true);
 
@@ -108,6 +119,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           isOfflineMode={isOfflineMode}
           activeScenarioName={activeScenarioName}
           onClose={() => setShowScenarioDrawer(false)}
+          benchModeEnabled={benchModeEnabled}
+          onToggleBenchMode={onToggleBenchMode}
+          benchTargetNodeKey={benchTargetNodeKey}
+          onSelectBenchTargetNode={onSelectBenchTargetNode}
+          benchStatus={benchStatus}
         />
       ) : (
         <div className="rounded-xl border border-slate-700 bg-slate-900 p-3 text-slate-200 flex items-center justify-between shadow-xs">

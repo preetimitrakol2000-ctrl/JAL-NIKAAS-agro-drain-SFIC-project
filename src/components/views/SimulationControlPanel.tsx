@@ -11,7 +11,8 @@
  */
 
 import React from 'react';
-import { Language } from '../../types';
+import { BenchNodeTelemetrySummary, Language } from '../../types';
+import { BENCH_NODE_KEYS } from '../../utils/benchTelemetry';
 import {
   CloudRain,
   Radio,
@@ -23,10 +24,7 @@ import {
   RotateCcw,
   Play,
   Pause,
-  Clock,
   Zap,
-  Activity,
-  Sliders,
   X,
 } from 'lucide-react';
 
@@ -41,6 +39,11 @@ interface SimulationControlPanelProps {
   isOfflineMode: boolean;
   activeScenarioName?: string | null;
   onClose?: () => void;
+  benchModeEnabled?: boolean;
+  onToggleBenchMode?: (enabled?: boolean) => void;
+  benchTargetNodeKey?: string;
+  onSelectBenchTargetNode?: (nodeKey: string) => void;
+  benchStatus?: BenchNodeTelemetrySummary | null;
 }
 
 export const SimulationControlPanel: React.FC<SimulationControlPanelProps> = ({
@@ -54,6 +57,11 @@ export const SimulationControlPanel: React.FC<SimulationControlPanelProps> = ({
   isOfflineMode,
   activeScenarioName,
   onClose,
+  benchModeEnabled = false,
+  onToggleBenchMode,
+  benchTargetNodeKey = 'N1',
+  onSelectBenchTargetNode,
+  benchStatus = null,
 }) => {
   const scenarios = [
     {
@@ -202,6 +210,77 @@ export const SimulationControlPanel: React.FC<SimulationControlPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Live Raspberry Pi Bench Hardware Bridge Strip */}
+      {onToggleBenchMode && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 text-xs">
+          <div className="flex items-center gap-2.5">
+            <Cpu className={`h-4 w-4 ${benchModeEnabled ? 'text-emerald-400' : 'text-slate-400'}`} />
+            <div>
+              <span className="font-bold text-white">Raspberry Pi Bench Hardware Bridge</span>
+              <span className="ml-2 text-[11px] text-slate-400">
+                {benchModeEnabled
+                  ? `Simulation drift paused on ${benchTargetNodeKey} while Live Pi Bench Telemetry is active`
+                  : `All 12 nodes running Simulated Telemetry (switch ${benchTargetNodeKey} to read from /api/telemetry/bench)`}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onSelectBenchTargetNode && (
+              <select
+                value={benchTargetNodeKey}
+                onChange={(e) => onSelectBenchTargetNode(e.target.value)}
+                aria-label="Target node for Pi bench telemetry"
+                className="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 font-mono text-xs font-bold text-slate-100 focus:outline-emerald-500"
+              >
+                {BENCH_NODE_KEYS.map((key) => (
+                  <option key={key} value={key}>
+                    Node {key}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono text-[11px] font-semibold border ${
+                benchStatus?.connected
+                  ? 'border-emerald-600/60 bg-emerald-950/80 text-emerald-300'
+                  : benchStatus?.status === 'stale'
+                  ? 'border-amber-600/60 bg-amber-950/80 text-amber-300'
+                  : 'border-slate-700 bg-slate-800 text-slate-400'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  benchStatus?.connected
+                    ? 'bg-emerald-400 animate-pulse'
+                    : benchStatus?.status === 'stale'
+                    ? 'bg-amber-400'
+                    : 'bg-slate-500'
+                }`}
+              />
+              {benchStatus?.connected
+                ? `Connected (${benchTargetNodeKey})`
+                : benchStatus?.status === 'stale'
+                ? `Stale (${benchTargetNodeKey})`
+                : 'Disconnected'}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => onToggleBenchMode()}
+              className={`rounded-lg px-3 py-1 text-xs font-bold transition-colors ${
+                benchModeEnabled
+                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
+              }`}
+            >
+              {benchModeEnabled ? 'Using Live Pi Bench' : 'Switch to Live Pi Bench'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Scenarios Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 text-xs">
