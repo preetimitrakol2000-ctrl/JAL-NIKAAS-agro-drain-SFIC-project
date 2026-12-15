@@ -7,10 +7,13 @@ memory, so it becomes available again after the Pi's next upload if the website 
 
 ## Configure the website
 
-Set `PI_TELEMETRY_API_KEY` in the website server's environment to a long random secret.
-For local development, copy `.env.example` to `.env` and replace the example value.
-For a deployed site, add the variable in the hosting provider's server environment.
-Do not put the key in frontend code or commit a real key.
+Generate a long random secret (for example, with
+`python3 -c "import secrets; print(secrets.token_urlsafe(32))"`). Set it as
+`PI_TELEMETRY_API_KEY` in the website server's environment and use the same value
+on the Pi. For local development, copy `.env.example` to `.env` and set the value.
+For a deployed site, add it in the hosting provider's server environment, then
+restart or redeploy. Both Pi upload endpoints require this bearer token. Do not put
+the key in frontend code or commit a real key.
 
 ## Files to put on the Pi
 
@@ -56,6 +59,23 @@ for this two-sensor unit.
 7. In the website's **Officer → Live Monitoring** view, select the configured node.
    It should show **Pi connected**, live levels, alerts, and the last received time.
    Data older than 30 seconds is marked stale.
+
+## Alternative: direct bench bridge
+
+For the HC-SR04 bench rig, `scripts/pi_bench_bridge.py` posts directly to the
+authenticated bench endpoint. Set the same `PI_TELEMETRY_API_KEY` in the Pi's
+environment and pass the website's full endpoint URL:
+
+```sh
+export PI_TELEMETRY_API_KEY="the-same-long-random-secret"
+python3 scripts/pi_bench_bridge.py \
+  --url https://your-deployed-site.example/api/telemetry/bench --node N1
+```
+
+For local development, use
+`http://localhost:3000/api/telemetry/bench`. Network URLs must use HTTPS. The bridge
+also accepts `JAL_NIKAAS_BENCH_URL` in place of `--url`; it reports HTTP errors such
+as `401` (wrong/missing key) or `503` (website key not configured).
 
 The Pi's local dashboard remains at `http://<pi-ip>:5000`. Network connections require
 HTTPS; plain HTTP is allowed only for localhost testing.

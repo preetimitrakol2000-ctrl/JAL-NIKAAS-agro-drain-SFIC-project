@@ -32,11 +32,14 @@ Off-Pi Fallback:
   so you can verify end-to-end server & dashboard integration on any machine.
 
 Examples:
-  # On Raspberry Pi targeting node N1:
-  python3 scripts/pi_bench_bridge.py --url http://localhost:3000/api/telemetry/bench --node N1
+  # On Raspberry Pi targeting node N1 (key comes from the environment):
+  export PI_TELEMETRY_API_KEY="your-long-random-secret"
+  python3 scripts/pi_bench_bridge.py \\
+      --url https://your-site.example/api/telemetry/bench --node N1
 
   # Off-Pi dry-run cycling through normal -> rising -> backflow -> critical -> fault:
-  python3 scripts/pi_bench_bridge.py --dry-run --dry-run-scenario cycle --interval 1.5
+  python3 scripts/pi_bench_bridge.py --dry-run \\
+      --url http://localhost:3000/api/telemetry/bench --dry-run-scenario cycle
 """
 
 from __future__ import annotations
@@ -49,6 +52,7 @@ import statistics
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -287,20 +291,35 @@ def distance_to_water_level_cm(distance_cm: Optional[float], mount_height_cm: fl
     return round(mount_height_cm - distance_cm, 1)
 
 
-def post_bench_payload(url: str, payload: Dict[str, Any], timeout_s: float = 4.0) -> Optional[Dict[str, Any]]:
+def post_bench_payload(
+    url: str,
+    payload: Dict[str, Any],
+    api_key: str,
+    timeout_s: float = 4.0,
+) -> Optional[Dict[str, Any]]:
     """POSTs JSON telemetry payload to /api/telemetry/bench and returns decoded JSON."""
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
         method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw)
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
+    except urllib.error.HTTPError as exc:
+        details = exc.read().decode("utf-8", errors="replace")
+        print(
+            f"[pi_bench_bridge] POST rejected (HTTP {exc.code}): {details or exc.reason}",
+            file=sys.stderr,
+        )
+        return None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         print(f"[pi_bench_bridge] POST failed ({url}): {exc}", file=sys.stderr)
         return None
 
@@ -344,8 +363,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--url",
-        default=os.environ.get("JAL_NIKAAS_BENCH_URL", "http://localhost:3000/api/telemetry/bench"),
-        help="Target /api/telemetry/bench endpoint URL",
+        default=os.environ.get("JAL_NIKAAS_BENCH_URL"),
+        help="Target /api/telemetry/bench endpoint URL (or set JAL_NIKAAS_BENCH_URL)",
     )
     parser.add_argument(
         "--node",
@@ -406,6 +425,18 @@ def main() -> int:
     )
 
     args = parser.parse_args()
+    if not args.url:
+        parser.error("provide --url or set JAL_NIKAAS_BENCH_URL")
+    api_key = os.environ.get("PI_TELEMETRY_API_KEY", "")
+    if not api_key:
+        parser.error("set PI_TELEMETRY_API_KEY in the environment")
+    parsed_url = urllib.parse.urlparse(args.url)
+    if not parsed_url.hostname or (
+        parsed_url.scheme != "https"
+        and parsed_url.hostname not in ("localhost", "127.0.0.1", "::1")
+    ):
+        parser.error("network telemetry URLs must use HTTPS")
+
     driver = BenchHardwareDriver(
         dry_run=args.dry_run,
         float_gpio=args.float_gpio,
@@ -470,7 +501,7 @@ def main() -> int:
                 payload["faultReason"] = "; ".join(fault_reasons)
 
             # 5. POST telemetry to Jal-Nikaas backend
-            response = post_bench_payload(args.url, payload)
+            response = post_bench_payload(args.url, payload, api_key)
 
             # 6. Drive GPIO24 (Green LED), GPIO25 (Red LED), GPIO18 (Buzzer)
             green_on, red_on, buzzer_on = resolve_led_buzzer_state(

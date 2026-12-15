@@ -7,6 +7,8 @@ and a Gram Panchayat officer dashboard (monitoring, GIS map, alerts, work orders
 The dashboard uses simulated demo readings by default. It can also receive live
 two-sensor readings from the Raspberry Pi 5; see
 [`raspberry_pi/README.md`](raspberry_pi/README.md) for setup.
+Configure `PI_TELEMETRY_API_KEY` on the website server and the Pi before sending
+readings; both Pi upload endpoints require the same bearer token.
 
 ## Run locally
 

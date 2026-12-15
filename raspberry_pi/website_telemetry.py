@@ -18,16 +18,25 @@ class WebsiteTelemetryPublisher:
         self._state = None
         self._thread = None
 
-        if self.url and self.api_key:
-            parsed = urllib.parse.urlparse(self.url)
-            if parsed.scheme != "https" and parsed.hostname not in (
-                "localhost",
-                "127.0.0.1",
-                "::1",
-            ):
-                raise ValueError("website_url must use HTTPS when connecting over a network")
-            self._thread = threading.Thread(target=self._run, daemon=True)
-            self._thread.start()
+        if not self.url:
+            raise ValueError("Set website_url in config.json to the website's public base URL")
+        if not self.api_key:
+            raise ValueError("Set website_api_key in config.json to the server's PI_TELEMETRY_API_KEY")
+
+        parsed = urllib.parse.urlparse(self.url)
+        if not parsed.hostname or parsed.scheme not in ("https", "http"):
+            raise ValueError("website_url must be a valid HTTPS URL")
+        if parsed.scheme != "https" and parsed.hostname not in (
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        ):
+            raise ValueError("website_url must use HTTPS when connecting over a network")
+        if self.node_code not in {f"JN-{number:03d}" for number in range(1, 13)}:
+            raise ValueError("node_code must be JN-001 through JN-012")
+
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
 
     def publish(self, state):
         if self._thread is None:
@@ -65,5 +74,8 @@ class WebsiteTelemetryPublisher:
                 with urllib.request.urlopen(request, timeout=8) as response:
                     if response.status != 202:
                         print(f"Website telemetry rejected: HTTP {response.status}")
+            except urllib.error.HTTPError as exc:
+                details = exc.read().decode("utf-8", errors="replace")
+                print(f"Website telemetry rejected (HTTP {exc.code}): {details or exc.reason}")
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 print(f"Website telemetry failed: {exc}")

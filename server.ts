@@ -33,6 +33,24 @@ function isValidLevel(value: unknown): value is number | null {
   return value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1000);
 }
 
+function authorizeTelemetryRequest(req: Request, res: Response): boolean {
+  const expectedKey = process.env.PI_TELEMETRY_API_KEY;
+  const authorization = req.header('authorization') || '';
+  const suppliedKey = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+
+  if (!expectedKey) {
+    res.status(503).json({ success: false, message: 'Pi telemetry is not configured on this server.' });
+    return false;
+  }
+  const expected = Buffer.from(expectedKey);
+  const supplied = Buffer.from(suppliedKey);
+  if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) {
+    res.status(401).json({ success: false, message: 'Invalid telemetry credentials.' });
+    return false;
+  }
+  return true;
+}
+
 function getPort(): number {
   // If --port passed in CLI args (e.g. --port 3000), prioritize it
   const portArgIndex = process.argv.indexOf('--port');
@@ -56,18 +74,7 @@ app.use(express.json());
 // ---------------- RASPBERRY PI TELEMETRY API ----------------
 
 app.post('/api/telemetry', (req: Request, res: Response) => {
-  const expectedKey = process.env.PI_TELEMETRY_API_KEY;
-  const authorization = req.header('authorization') || '';
-  const suppliedKey = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
-
-  if (!expectedKey) {
-    return res.status(503).json({ success: false, message: 'Pi telemetry is not configured on this server.' });
-  }
-  const expected = Buffer.from(expectedKey);
-  const supplied = Buffer.from(suppliedKey);
-  if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) {
-    return res.status(401).json({ success: false, message: 'Invalid telemetry credentials.' });
-  }
+  if (!authorizeTelemetryRequest(req, res)) return;
 
   const { nodeCode, farm_cm, canal_cm, status, alerts, rate_farm, rate_canal } = req.body ?? {};
   if (
@@ -1211,9 +1218,11 @@ function computeBenchRiskPreview(reading: {
 
 /**
  * POST /api/telemetry/bench
- * Accepts JSON payloads from a local Raspberry Pi bench rig.
+ * Accepts authenticated JSON payloads from a Raspberry Pi bench rig.
  */
 app.post('/api/telemetry/bench', (req: Request, res: Response) => {
+  if (!authorizeTelemetryRequest(req, res)) return;
+
   const body = req.body;
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return res.status(400).json({ success: false, message: 'JSON object payload required.' });
