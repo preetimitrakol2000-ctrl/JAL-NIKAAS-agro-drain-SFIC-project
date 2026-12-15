@@ -7,10 +7,10 @@ memory, so it becomes available again after the Pi's next upload if the website 
 
 ## Configure the website
 
-Set `PI_TELEMETRY_API_KEY` in the website server's environment to a long random secret.
-For local development, copy `.env.example` to `.env` and replace the example value.
-For a deployed site, add the variable in the hosting provider's server environment.
-Do not put the key in frontend code or commit a real key.
+Set `PI_TELEMETRY_API_KEY` in the website server's environment to a new, long random
+secret. For Vercel deployments, also configure the Upstash Redis REST URL and token as
+described in the root README. Do not put the key in frontend code, `config.json`, or a
+committed environment file.
 
 ## Files to put on the Pi
 
@@ -33,19 +33,21 @@ alerts, and SQLite logging while sending readings to the website.
 3. On Raspberry Pi OS, install `python3-rpi-lgpio` for the original script's
    `RPi.GPIO` import on Pi 5. Do not install legacy `RPi.GPIO` alongside it. Keep
    the original script's other dependencies, including Flask, installed.
-4. Configure the website server with `PI_TELEMETRY_API_KEY` (a long random secret).
-   Set the same secret in the Pi's `config.json`; keep that file private.
+4. Configure the website server with `PI_TELEMETRY_API_KEY` (a new long random secret).
+   Set the same secret in the Pi process environment; keep it private.
 5. Add or merge these entries into the existing `config.json` beside
    `jalnikaas_base.py`. Preserve your existing sensor calibration and alert settings:
 
 ```json
 {
   "website_url": "https://your-deployed-site.example",
-  "website_api_key": "the-same-long-random-secret",
   "node_code": "JN-001",
   "website_upload_interval_s": 5
 }
 ```
+
+On the Pi, export `PI_TELEMETRY_API_KEY` before starting the monitor, or configure it
+in a private service environment file. Do not commit the key.
 
 The website URL must be the public HTTPS address of the website, not the Pi's local
 dashboard address. The API accepts `JN-001` through `JN-012`; `JN-001` is the default

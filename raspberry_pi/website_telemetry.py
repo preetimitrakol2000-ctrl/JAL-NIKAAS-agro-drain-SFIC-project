@@ -1,6 +1,7 @@
 """Send the Pi monitor's latest sensor state to the Jal-Nikaas website API."""
 
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -11,14 +12,17 @@ import urllib.request
 class WebsiteTelemetryPublisher:
     def __init__(self, config):
         self.url = config.get("website_url", "").rstrip("/")
-        self.api_key = config.get("website_api_key", "")
+        self.api_key = os.environ.get("PI_TELEMETRY_API_KEY", "")
         self.node_code = config.get("node_code", "JN-001")
         self.interval = max(1, int(config.get("website_upload_interval_s", 5)))
         self._lock = threading.Lock()
         self._state = None
         self._thread = None
 
-        if self.url and self.api_key:
+        if self.url and not self.api_key:
+            raise ValueError("Set PI_TELEMETRY_API_KEY in the process environment.")
+
+        if self.url:
             parsed = urllib.parse.urlparse(self.url)
             if parsed.scheme != "https" and parsed.hostname not in (
                 "localhost",
