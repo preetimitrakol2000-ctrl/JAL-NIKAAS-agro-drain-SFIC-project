@@ -264,6 +264,18 @@ export interface TelemetryPoint {
   riskLevel?: RiskLevel;
 }
 
+export interface PiTelemetryReading {
+  nodeCode: string;
+  farm_cm: number | null;
+  canal_cm: number | null;
+  diff_cm: number | null;
+  status: 'NORMAL' | 'ALERT';
+  alerts: string[];
+  rate_farm: number;
+  rate_canal: number;
+  receivedAt: string;
+}
+
 export interface CropInfo {
   id: string;
   name: string;

@@ -12,6 +12,7 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
+import { timingSafeEqual } from 'crypto';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 
@@ -21,6 +22,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+const telemetryByNode = new Map<string, Record<string, unknown>>();
+const validNodeCodes = new Set([
+  'JN-001', 'JN-002', 'JN-003', 'JN-004', 'JN-005', 'JN-006',
+  'JN-007', 'JN-008', 'JN-009', 'JN-010', 'JN-011', 'JN-012',
+]);
+const validTelemetryAlerts = new Set(['BACKFLOW', 'FAST_RISE', 'CRITICAL', 'SENSOR_FAULT']);
+
+function isValidLevel(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1000);
+}
 
 function getPort(): number {
   // If --port passed in CLI args (e.g. --port 3000), prioritize it
@@ -41,6 +52,60 @@ function getPort(): number {
 const PORT = getPort();
 
 app.use(express.json());
+
+// ---------------- RASPBERRY PI TELEMETRY API ----------------
+
+app.post('/api/telemetry', (req: Request, res: Response) => {
+  const expectedKey = process.env.PI_TELEMETRY_API_KEY;
+  const authorization = req.header('authorization') || '';
+  const suppliedKey = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+
+  if (!expectedKey) {
+    return res.status(503).json({ success: false, message: 'Pi telemetry is not configured on this server.' });
+  }
+  const expected = Buffer.from(expectedKey);
+  const supplied = Buffer.from(suppliedKey);
+  if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) {
+    return res.status(401).json({ success: false, message: 'Invalid telemetry credentials.' });
+  }
+
+  const { nodeCode, farm_cm, canal_cm, status, alerts, rate_farm, rate_canal } = req.body ?? {};
+  if (
+    typeof nodeCode !== 'string' ||
+    !validNodeCodes.has(nodeCode) ||
+    !isValidLevel(farm_cm) ||
+    !isValidLevel(canal_cm) ||
+    !['NORMAL', 'ALERT'].includes(status) ||
+    !Array.isArray(alerts) ||
+    alerts.length > validTelemetryAlerts.size ||
+    !alerts.every((alert: unknown) => typeof alert === 'string' && validTelemetryAlerts.has(alert)) ||
+    typeof rate_farm !== 'number' ||
+    !Number.isFinite(rate_farm) ||
+    typeof rate_canal !== 'number' ||
+    !Number.isFinite(rate_canal)
+  ) {
+    return res.status(400).json({ success: false, message: 'Invalid telemetry payload.' });
+  }
+
+  const receivedAt = new Date().toISOString();
+  telemetryByNode.set(nodeCode, {
+    nodeCode,
+    farm_cm,
+    canal_cm,
+    diff_cm: farm_cm === null || canal_cm === null ? null : Number((farm_cm - canal_cm).toFixed(1)),
+    status,
+    alerts,
+    rate_farm,
+    rate_canal,
+    receivedAt,
+  });
+
+  return res.status(202).json({ success: true, receivedAt });
+});
+
+app.get('/api/telemetry', (_req: Request, res: Response) => {
+  return res.json({ success: true, readings: Object.fromEntries(telemetryByNode) });
+});
 
 // ---------------- DETERMINISTIC 32-BIT FNV-1a HASH ENGINE ----------------
 

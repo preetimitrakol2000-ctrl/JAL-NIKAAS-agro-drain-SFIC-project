@@ -5,7 +5,7 @@
  */
 
 import React, { useState } from 'react';
-import { LocationData, Language, RiskThresholdConfig } from '../../types';
+import { LocationData, Language, PiTelemetryReading, RiskThresholdConfig } from '../../types';
 import { getTranslation } from '../../utils/i18n';
 import { WaterLevelChart } from '../charts/WaterLevelChart';
 import {
@@ -43,6 +43,8 @@ interface LiveMonitoringViewProps {
   onOpenThresholdModal: () => void;
   onToggleBeacon?: (locationId: string) => void;
   thresholds?: RiskThresholdConfig;
+  piReading?: PiTelemetryReading;
+  piTelemetryAvailable: boolean;
 }
 
 export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
@@ -57,6 +59,8 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
   onOpenThresholdModal,
   onToggleBeacon,
   thresholds,
+  piReading,
+  piTelemetryAvailable,
 }) => {
   const [localityFilter, setLocalityFilter] = useState<string>('ALL');
   const [riskFilter, setRiskFilter] = useState<string>('ALL');
@@ -84,6 +88,14 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
 
   const isBackflow = location.differentialLevelCm <= 0;
   const isRisingFast = location.rateOfRiseCmHr >= 4.0;
+  const piReadingAgeMs = piReading ? Date.now() - Date.parse(piReading.receivedAt) : Infinity;
+  const piConnectionLabel = !piTelemetryAvailable
+    ? 'API unavailable'
+    : !piReading
+    ? 'Waiting for Pi'
+    : piReadingAgeMs > 30_000
+    ? 'Pi data stale'
+    : 'Pi connected';
 
   return (
     <div className="space-y-6">
@@ -211,6 +223,10 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
             <p className="text-xs text-slate-500 mt-1">
               Locality: {location.localityName} • {location.block} Block, {location.district} District • Canal Type: {location.canalType.replace('_', ' ')} • Ground Elevation: {location.elevationMeters}m
             </p>
+            <p className={`mt-1 text-xs font-semibold ${piReadingAgeMs <= 30_000 ? 'text-emerald-700' : 'text-slate-500'}`}>
+              Raspberry Pi 5: {piConnectionLabel}
+              {piReading && ` · received ${new Date(piReading.receivedAt).toLocaleTimeString()}`}
+            </p>
           </div>
 
           <div className="flex items-center gap-2">
@@ -254,7 +270,9 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
                 <Droplets className="h-4 w-4 text-emerald-600" />
                 <span>Farm-Side Level</span>
               </span>
-              <span className="font-mono text-[10px] text-slate-400">JSN-SR04T</span>
+              <span className="font-mono text-[10px] text-slate-400">
+                {piReading ? 'Pi ultrasonic' : 'JSN-SR04T'}
+              </span>
             </div>
             <div className="flex items-baseline gap-2">
               <span className="text-3xl font-extrabold font-mono text-slate-900">
@@ -263,8 +281,14 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
               <span className="text-xs text-slate-500 font-bold">cm</span>
             </div>
             <div className="flex justify-between items-center text-[11px] text-slate-500 border-t border-slate-100 pt-2 font-mono">
-              <span>Raw Dist: {location.rawSensorDistanceCm}cm</span>
-              <span>Bat: {farm.batteryPct}%</span>
+              {piReading ? (
+                <span>Reading: {farm.status === 'FAULT' ? 'sensor fault' : 'live'}</span>
+              ) : (
+                <>
+                  <span>Raw Dist: {location.rawSensorDistanceCm}cm</span>
+                  <span>Bat: {farm.batteryPct}%</span>
+                </>
+              )}
             </div>
           </div>
 
@@ -275,7 +299,9 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
                 <Droplets className="h-4 w-4 text-sky-600" />
                 <span>Downstream Canal</span>
               </span>
-              <span className="font-mono text-[10px] text-slate-400">JSN-SR04T</span>
+              <span className="font-mono text-[10px] text-slate-400">
+                {piReading ? 'Pi ultrasonic' : 'JSN-SR04T'}
+              </span>
             </div>
             <div className="flex items-baseline gap-2">
               <span className="text-3xl font-extrabold font-mono text-slate-900">
@@ -284,8 +310,14 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
               <span className="text-xs text-slate-500 font-bold">cm</span>
             </div>
             <div className="flex justify-between items-center text-[11px] text-slate-500 border-t border-slate-100 pt-2 font-mono">
-              <span>Freeboard: {location.freeboardCm}cm</span>
-              <span>Bat: {downstream.batteryPct}%</span>
+              {piReading ? (
+                <span>Reading: {downstream.status === 'FAULT' ? 'sensor fault' : 'live'}</span>
+              ) : (
+                <>
+                  <span>Freeboard: {location.freeboardCm}cm</span>
+                  <span>Bat: {downstream.batteryPct}%</span>
+                </>
+              )}
             </div>
           </div>
 
@@ -327,13 +359,19 @@ export const LiveMonitoringView: React.FC<LiveMonitoringViewProps> = ({
             </div>
             <div className="flex items-baseline gap-2">
               <span className="text-3xl font-extrabold font-mono text-slate-900">
-                {location.flowSensor.velocityMs}
+                {location.flowSensor.status === 'FAULT' ? '—' : location.flowSensor.velocityMs}
               </span>
               <span className="text-xs text-slate-500 font-bold">m/s</span>
             </div>
             <div className="flex justify-between items-center text-[11px] text-slate-500 border-t border-slate-100 pt-2 font-mono">
-              <span>Discharge: {location.flowSensor.dischargeLs} L/s</span>
-              <span className="uppercase font-bold text-slate-700">{location.flowSensor.direction}</span>
+              <span>
+                {location.flowSensor.status === 'FAULT'
+                  ? 'Not measured by this Pi'
+                  : `Discharge: ${location.flowSensor.dischargeLs} L/s`}
+              </span>
+              <span className="uppercase font-bold text-slate-700">
+                {location.flowSensor.status === 'FAULT' ? 'Not equipped' : location.flowSensor.direction}
+              </span>
             </div>
           </div>
         </div>

@@ -4,7 +4,9 @@ Smart agricultural field drainage and waterlogging early-alert prototype for Eas
 Two interfaces: a farmer view (colour status, voice advice, Bengali / Hindi / English)
 and a Gram Panchayat officer dashboard (monitoring, GIS map, alerts, work orders).
 
-All sensor readings in this prototype are simulated demo data.
+The dashboard uses simulated demo readings by default. It can also receive live
+two-sensor readings from the Raspberry Pi 5; see
+[`raspberry_pi/README.md`](raspberry_pi/README.md) for setup.
 
 ## Run locally
 

@@ -21,6 +21,7 @@ import {
   HistoricalEvent,
   AreaRecommendation,
   CropInfo,
+  PiTelemetryReading,
 } from './types';
 import {
   INITIAL_LOCATIONS,
@@ -114,6 +115,8 @@ export default function App() {
   const [events, setEvents] = useState<HistoricalEvent[]>(HISTORICAL_EVENTS);
   const [recommendations] = useState<AreaRecommendation[]>(AREA_RECOMMENDATIONS);
   const [crops] = useState<CropInfo[]>(CROPS_CATALOG);
+  const [piTelemetry, setPiTelemetry] = useState<Record<string, PiTelemetryReading>>({});
+  const [piTelemetryAvailable, setPiTelemetryAvailable] = useState(true);
 
   // Role and Navigation states
   const [role, setRole] = useState<UserRole>('farmer');
@@ -144,6 +147,136 @@ export default function App() {
   const holdCountdownRef = useRef<NodeJS.Timeout | null>(null);
   const simTicksRef = useRef(0); // simulation ticks since start or reset
   const demoTrendRef = useRef<Record<string, number>>(startingTrends());
+
+  // ---------------- RASPBERRY PI TELEMETRY ----------------
+  useEffect(() => {
+    let active = true;
+    let requestInFlight = false;
+
+    const pollTelemetry = async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
+      try {
+        const response = await fetch('/api/telemetry');
+        if (!response.ok) throw new Error(`Telemetry API returned HTTP ${response.status}`);
+        const result = (await response.json()) as {
+          readings: Record<string, PiTelemetryReading>;
+        };
+        if (!active) return;
+
+        const readings = result.readings || {};
+        setPiTelemetry(readings);
+        setPiTelemetryAvailable(true);
+        if (Object.keys(readings).length > 0) setIsSimulating(false);
+
+        setLocations((previous) =>
+          previous.map((location) => {
+            const reading = readings[location.nodeCode];
+            if (!reading || location.lastUpdated === reading.receivedAt) return location;
+
+            const farmLevel = reading.farm_cm;
+            const canalLevel = reading.canal_cm;
+            const differential =
+              farmLevel === null || canalLevel === null
+                ? location.differentialLevelCm
+                : computeDifferential(farmLevel, canalLevel)!;
+            const rateOfRise = Number((reading.rate_farm * 60).toFixed(2));
+            const riskLevel: LocationData['riskLevel'] = reading.alerts.includes('SENSOR_FAULT')
+              ? 'SENSOR_FAULT'
+              : reading.alerts.includes('CRITICAL')
+              ? 'CRITICAL'
+              : reading.alerts.includes('BACKFLOW')
+              ? 'BACKFLOW_RISK'
+              : reading.alerts.includes('FAST_RISE')
+              ? 'WARNING'
+              : 'NORMAL';
+            const hydraulic = farmLevel === null || canalLevel === null
+              ? { hydraulicState: 'STEADY' as const, hydraulicReason: 'Pi sensor fault: waiting for valid levels.' }
+              : classifyHydraulicState(
+                  farmLevel,
+                  canalLevel,
+                  rateOfRise,
+                  0,
+                  differential < 0 ? 'REVERSED' : 'UNKNOWN',
+                  Math.max(0, location.totalChannelDepthCm - farmLevel)
+                );
+            const receivedAt = reading.receivedAt;
+            const history =
+              farmLevel === null || canalLevel === null
+                ? location.history
+                : (() => {
+                    const historyPoint = {
+                      timestamp: receivedAt,
+                      farmLevel,
+                      downstreamLevel: canalLevel,
+                      differential,
+                      flowVelocityMs: 0,
+                      dischargeLs: 0,
+                      hydraulicState: hydraulic.hydraulicState,
+                      riskLevel,
+                    };
+                    const existingLastPoint = location.history[location.history.length - 1];
+                    return existingLastPoint &&
+                      Date.parse(receivedAt) - Date.parse(existingLastPoint.timestamp) < 60_000
+                      ? [...location.history.slice(0, -1), historyPoint]
+                      : [...location.history.slice(-431), historyPoint];
+                  })();
+            const alertSummary = reading.alerts.length > 0
+              ? reading.alerts.join(', ')
+              : 'No active Pi alerts.';
+
+            return {
+              ...location,
+              farmSideSensor: {
+                ...location.farmSideSensor,
+                levelCm: farmLevel,
+                status: farmLevel === null ? 'FAULT' : 'OK',
+                lastReadingTime: receivedAt,
+              },
+              downstreamSensor: {
+                ...location.downstreamSensor,
+                levelCm: canalLevel,
+                status: canalLevel === null ? 'FAULT' : 'OK',
+                lastReadingTime: receivedAt,
+              },
+              differentialLevelCm: differential,
+              rateOfRiseCmHr: rateOfRise,
+              freeboardCm: farmLevel === null
+                ? location.freeboardCm
+                : Math.max(0, location.totalChannelDepthCm - farmLevel),
+              riskLevel,
+              riskReason: `Raspberry Pi status: ${alertSummary}`,
+              hydraulicState: hydraulic.hydraulicState,
+              hydraulicReason: hydraulic.hydraulicReason,
+              flowSensor: {
+                ...location.flowSensor,
+                velocityMs: 0,
+                dischargeM3s: 0,
+                dischargeLs: 0,
+                direction: 'UNKNOWN',
+                isDirectlyMeasured: false,
+                sensorTechnology: 'Not measured by this Raspberry Pi',
+                status: 'FAULT',
+              },
+              lastUpdated: receivedAt,
+              history,
+            };
+          })
+        );
+      } catch {
+        if (active) setPiTelemetryAvailable(false);
+      } finally {
+        requestInFlight = false;
+      }
+    };
+
+    void pollTelemetry();
+    const timer = window.setInterval(() => void pollTelemetry(), 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   // Synchronize area selection to location
   const handleSelectArea = (areaId: string | null) => {
@@ -1444,6 +1577,8 @@ export default function App() {
                 onOpenThresholdModal={() => setIsThresholdModalOpen(true)}
                 onToggleBeacon={handleToggleBeacon}
                 thresholds={thresholds}
+                piReading={piTelemetry[currentLocation.nodeCode]}
+                piTelemetryAvailable={piTelemetryAvailable}
               />
             )}
 
